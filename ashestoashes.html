@@ -1,0 +1,2831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PSX Isometric Civilization Visualizer</title>
+  <style>
+    /* Reset and full-viewport canvas presentation with non-interactive backdrop readout */
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #07090e;
+      cursor: none;
+    }
+
+    #viewport {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #07090e;
+    }
+
+    canvas#psx-canvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      /* Crisp pixelated retro PS1 upscaling */
+      image-rendering: -moz-crisp-edges;
+      image-rendering: -webkit-crisp-edges;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    /* Subtle, non-interactive PSX-style backdrop readout in top-left corner */
+    #hud-status {
+      position: fixed;
+      top: 14px;
+      left: 16px;
+      pointer-events: none;
+      font-family: "Courier New", Courier, monospace;
+      font-size: clamp(10px, 1.15vw, 13px);
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      line-height: 1.45;
+      color: rgba(154, 184, 218, 0.56);
+      text-shadow: 1px 1px 0px rgba(4, 8, 16, 0.92);
+      text-transform: uppercase;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <canvas id="psx-canvas"></canvas>
+    <div id="hud-status" aria-hidden="true">
+      <div id="hud-timer">30:00</div>
+      <div id="hud-era">ERA: STONE AGE</div>
+      <div id="hud-relations">RELATIONS: NEUTRAL</div>
+    </div>
+  </div>
+
+  <script>
+    /**
+     * PSX-STYLE 2.5D ISOMETRIC IDLE CIVILIZATION SIMULATION
+     * ----------------------------------------------------
+     * - Subtle top-left backdrop status text (30:00 countdown, era, relations) with zero interactive controls.
+     * - Exact 30-minute (1,800.0s) autonomous cycle (2x progression speed) from Stone Age to Climax & Earth Recovery.
+     * - Low-res internal framebuffer (384x216 base, aspect-adapted) with PS1 vertex jitter,
+     *   ordered 4x4 Bayer dithering / 15-bit RGB555 color quantization, and subtle scanlines.
+     * - Two island civilizations (West: Crimson/Ochre, East: Cobalt/Teal) with organic diplomacy,
+     *   dense Medieval+ island urbanization, trade ships, naval warfare, amphibious invasions,
+     *   land battles, wipeout/rebirth mechanics, and 3 distinct endings (49.5% Nuclear with final
+     *   simultaneous dual-nuke mushroom clouds, 49.5% Climate Extinction, 1% Rare Warp-Hole Exodus).
+     */
+
+    (function () {
+      'use strict';
+
+      // ============================================================================
+      // 1. MASTER TIMELINE & CONSTANTS (EXACT 1,800 SECONDS = 30 MINUTES)
+      // ============================================================================
+      const CYCLE_DURATION = 1800.0; // Strictly 30 minutes per full simulation loop (2x speed)
+
+      // Historical Age Boundaries (in seconds, scaled proportionally to 1,800s)
+      const AGES = [
+        { id: 0, name: 'STONE AGE',      start: 0,    end: 240  }, // 00:00 - 04:00
+        { id: 1, name: 'BRONZE AGE',     start: 240,  end: 480  }, // 04:00 - 08:00
+        { id: 2, name: 'MEDIEVAL AGE',   start: 480,  end: 750  }, // 08:00 - 12:30
+        { id: 3, name: 'INDUSTRIAL AGE', start: 750,  end: 1050 }, // 12:30 - 17:30
+        { id: 4, name: 'MODERN AGE',     start: 1050, end: 1380 }, // 17:30 - 23:00
+        { id: 5, name: 'FUTURE AGE',     start: 1380, end: 1665 }, // 23:00 - 27:45
+        { id: 6, name: 'CLIMAX',         start: 1665, end: 1725 }, // 27:45 - 28:45
+        { id: 7, name: 'EARTH RECOVERY', start: 1725, end: 1800 }  // 28:45 - 30:00
+      ];
+
+      // Endings
+      const ENDING_NUCLEAR = 'NUCLEAR';
+      const ENDING_CLIMATE = 'CLIMATE';
+      const ENDING_EXODUS  = 'EXODUS';
+
+      // Isometric Map Dimensions
+      const GRID_W = 46;
+      const GRID_H = 46;
+      const TILE_W = 10; // Isometric tile width in low-res pixels
+      const TILE_H = 5;  // Isometric tile height in low-res pixels
+
+      // PS1 4x4 Ordered Bayer Dithering Matrix (values -4..+3)
+      const BAYER_4X4 = [
+        [-4,  0, -3,  1],
+        [ 2, -2,  3, -1],
+        [-3,  1, -4,  0],
+        [ 3, -1,  2, -2]
+      ];
+
+      // ============================================================================
+      // 2. CANVAS & PSX POST-PROCESSING SETUP
+      // ============================================================================
+      const canvas = document.getElementById('psx-canvas');
+      const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+
+      // Subtle Top-Left Backdrop HUD Elements
+      const hudTimerEl = document.getElementById('hud-timer');
+      const hudEraEl = document.getElementById('hud-era');
+      const hudRelationsEl = document.getElementById('hud-relations');
+      let lastHudSecond = -1;
+
+      // Offscreen buffer for PS1 color quantization & Bayer dithering
+      const offCanvas = document.createElement('canvas');
+      const offCtx = offCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+
+      let viewW = 384;
+      let viewH = 216;
+      let originX = 192;
+      let originY = 44;
+
+      function resizeCanvas() {
+        const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        // Maintain authentic PS1 ~240p vertical resolution, adapting width to viewport aspect
+        viewH = 224;
+        viewW = Math.max(256, Math.min(512, Math.round(viewH * aspect)));
+        canvas.width = viewW;
+        canvas.height = viewH;
+        offCanvas.width = viewW;
+        offCanvas.height = viewH;
+
+        // Center the isometric diamond cleanly in the viewport
+        originX = Math.floor(viewW * 0.5);
+        originY = Math.floor(viewH * 0.5 - (GRID_H * TILE_H) * 0.46);
+      }
+
+      window.addEventListener('resize', resizeCanvas);
+      resizeCanvas();
+
+      // ============================================================================
+      // 3. MATH & ISOMETRIC PROJECTION HELPERS (WITH PSX INTEGER VERTEX SNAPPING)
+      // ============================================================================
+      function clamp(v, min, max) {
+        return v < min ? min : v > max ? max : v;
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function dist2D(ax, ay, bx, by) {
+        const dx = ax - bx;
+        const dy = ay - by;
+        return Math.sqrt(dx * dx + dy * dy);
+      }
+
+      // Deterministic pseudo-random noise for terrain generation
+      function hash2D(x, y, seed) {
+        let n = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453123;
+        return n - Math.floor(n);
+      }
+
+      function valueNoise(x, y, seed) {
+        const ix = Math.floor(x);
+        const iy = Math.floor(y);
+        const fx = x - ix;
+        const fy = y - iy;
+        const ux = fx * fx * (3 - 2 * fx);
+        const uy = fy * fy * (3 - 2 * fy);
+        const a = hash2D(ix, iy, seed);
+        const b = hash2D(ix + 1, iy, seed);
+        const c = hash2D(ix, iy + 1, seed);
+        const d = hash2D(ix + 1, iy + 1, seed);
+        return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+      }
+
+      function fbm(x, y, seed) {
+        return (
+          valueNoise(x * 0.14, y * 0.14, seed) * 0.55 +
+          valueNoise(x * 0.32, y * 0.32, seed + 19) * 0.30 +
+          valueNoise(x * 0.65, y * 0.65, seed + 47) * 0.15
+        );
+      }
+
+      /**
+       * Converts world isometric grid coordinates (gx, gy, elevation z) into
+       * integer-snapped PSX screen pixels (simulating PS1 GTE fixed-point jitter).
+       */
+      function isoToScreen(gx, gy, z = 0) {
+        const rawX = originX + (gx - gy) * (TILE_W * 0.5);
+        const rawY = originY + (gx + gy) * (TILE_H * 0.5) - z;
+        return {
+          x: Math.round(rawX),
+          y: Math.round(rawY)
+        };
+      }
+
+      // ============================================================================
+      // 4. SIMULATION STATE
+      // ============================================================================
+      const world = {
+        seed: Math.random() * 1000,
+        elapsed: 0,
+        lastFrameTime: 0,
+        ageIndex: 0,
+        ageProgress: 0,
+        relations: 0.0,         // -1.0 (Total War) to +1.0 (Allied/United)
+        relationTarget: 0.1,
+        relationTimer: 8,
+        harmonyStreak: 0,
+        pollution: 0.0,         // 0.0 (Clean) to 1.0 (Toxic Yellow Smog)
+        radiation: 0.0,         // 0.0 (Clean) to 1.0 (Nuclear Winter/Ash)
+        seaLevelOffset: 0.0,    // Rises during Climate Change Climax
+        endingType: null,
+        endingTimer: 0,
+        finalNukesLaunched: false,
+        warpHoleScale: 0,
+        warpHoleAngle: 0,
+        flashAlpha: 0,
+        flashColor: [255, 255, 255],
+        weather: {
+          type: 'CLEAR', // 'CLEAR', 'RAIN', 'STORM', 'SNOW', 'TORNADO', 'TSUNAMI'
+          timer: 0,
+          targetIsland: -1,
+          x: 22.5,
+          y: 22.5,
+          lightningFlash: 0
+        },
+        tiles: [],
+        trees: [],
+        craters: [],
+        civs: [],
+        units: [],
+        ships: [],
+        aircraft: [],
+        wildlife: [],
+        vehicles: [],
+        projectiles: [],
+        particles: []
+      };
+
+      // ============================================================================
+      // 5. TERRAIN & ISLAND GENERATION (TWO LANDMASSES DIVIDED BY WATER CHANNEL)
+      // ============================================================================
+      function generateTerrain() {
+        world.tiles = [];
+        world.trees = [];
+        world.craters = [];
+
+        const s = world.seed;
+        for (let y = 0; y < GRID_H; y++) {
+          const row = [];
+          for (let x = 0; x < GRID_W; x++) {
+            const nx = x / (GRID_W - 1);
+            const ny = y / (GRID_H - 1);
+
+            // West Island center (~0.24, 0.50), East Island center (~0.76, 0.50)
+            const dWest = Math.hypot((nx - 0.24) * 1.45, (ny - 0.50) * 1.12);
+            const dEast = Math.hypot((nx - 0.76) * 1.45, (ny - 0.50) * 1.12);
+
+            const nVal = fbm(x, y, s);
+            const hWest = Math.max(0, 1.05 - dWest * 2.15) * (0.65 + nVal * 0.65);
+            const hEast = Math.max(0, 1.05 - dEast * 2.15) * (0.65 + nVal * 0.65);
+
+            // Carve a navigable ocean channel down the middle
+            const channelFactor = Math.exp(-Math.pow((nx - 0.50) * 9.5, 2));
+            let height = Math.max(hWest, hEast) * (1.0 - channelFactor * 0.92);
+
+            // Keep outer map edges ocean
+            const edgeDist = Math.min(nx, 1 - nx, ny, 1 - ny);
+            if (edgeDist < 0.06) {
+              height *= edgeDist / 0.06;
+            }
+
+            let ownerIsland = -1;
+            if (height >= 0.24) {
+              ownerIsland = nx < 0.5 ? 0 : 1;
+            }
+
+            row.push({
+              x,
+              y,
+              height,
+              ownerIsland,
+              occupied: false,
+              road: false,
+              scorched: 0,
+              ditherBit: (x + y) & 1
+            });
+          }
+          world.tiles.push(row);
+        }
+
+        // Populate initial lush forests on fertile grassland tiles
+        spawnForests(95);
+      }
+
+      function spawnForests(targetCount) {
+        let attempts = 0;
+        while (world.trees.length < targetCount && attempts < 1400) {
+          attempts++;
+          const tx = Math.floor(Math.random() * GRID_W);
+          const ty = Math.floor(Math.random() * GRID_H);
+          const tile = world.tiles[ty][tx];
+          if (
+            tile.ownerIsland !== -1 &&
+            tile.height > 0.29 &&
+            tile.height < 0.68 &&
+            !tile.occupied &&
+            !tile.road &&
+            tile.scorched < 0.2
+          ) {
+            const tooClose = world.trees.some(t => Math.abs(t.x - tx) + Math.abs(t.y - ty) < 2);
+            if (!tooClose) {
+              world.trees.push({
+                x: tx + (Math.random() - 0.5) * 0.35,
+                y: ty + (Math.random() - 0.5) * 0.35,
+                tx,
+                ty,
+                size: 0.7 + Math.random() * 0.6,
+                pine: tile.height > 0.53 || Math.random() < 0.35,
+                health: 1.0
+              });
+            }
+          }
+        }
+      }
+
+      function findIslandCenter(islandId) {
+        let bestTile = null;
+        let bestScore = -999;
+        const targetX = islandId === 0 ? 11 : 34;
+        const targetY = 23;
+        for (let y = 4; y < GRID_H - 4; y++) {
+          for (let x = 4; x < GRID_W - 4; x++) {
+            const t = world.tiles[y][x];
+            if (t.ownerIsland === islandId && t.height > 0.34 && t.height < 0.64) {
+              const dist = Math.hypot(x - targetX, y - targetY);
+              const score = t.height * 4 - dist * 0.35;
+              if (score > bestScore) {
+                bestScore = score;
+                bestTile = t;
+              }
+            }
+          }
+        }
+        return bestTile;
+      }
+
+      function findCoastalTile(islandId) {
+        const candidates = [];
+        for (let y = 3; y < GRID_H - 3; y++) {
+          for (let x = 3; x < GRID_W - 3; x++) {
+            const t = world.tiles[y][x];
+            if (t.ownerIsland === islandId && t.height >= 0.25 && t.height <= 0.36 && !t.occupied) {
+              const facesCenter = islandId === 0 ? x >= 13 : x <= 32;
+              if (facesCenter) candidates.push(t);
+            }
+          }
+        }
+        if (candidates.length === 0) return findIslandCenter(islandId);
+        return candidates[Math.floor(Math.random() * candidates.length)];
+      }
+
+      // ============================================================================
+      // 6. CIVILIZATION INITIALIZATION & RESET LOGIC
+      // ============================================================================
+      function initCycle(firstBoot = false) {
+        world.seed = Math.random() * 10000;
+        world.elapsed = 0;
+        world.ageIndex = 0;
+        world.ageProgress = 0;
+        world.relations = -0.25;
+        world.relationTarget = -0.45;
+        world.relationTimer = 5.5;
+        world.harmonyStreak = 0;
+        world.pollution = 0;
+        world.radiation = 0;
+        world.seaLevelOffset = 0;
+
+        // Pre-select the cycle's ending so early visual cues can appear naturally:
+        // 1/100 chance for Space Exodus, ~49.5% Climate Extinction, ~49.5% Nuclear Devastation
+        const roll = Math.random();
+        if (roll < 0.01) {
+          world.endingType = ENDING_EXODUS;
+        } else if (roll < 0.505) {
+          world.endingType = ENDING_CLIMATE;
+        } else {
+          world.endingType = ENDING_NUCLEAR;
+        }
+
+        world.endingTimer = 0;
+        world.finalNukesLaunched = false;
+        world.warpHoleScale = 0;
+        world.warpHoleAngle = 0;
+        world.flashAlpha = 0;
+        world.weather = {
+          type: 'CLEAR',
+          timer: 14 + Math.random() * 14,
+          targetIsland: -1,
+          x: 22.5,
+          y: 22.5,
+          lightningFlash: 0
+        };
+
+        world.units = [];
+        world.ships = [];
+        world.aircraft = [];
+        world.wildlife = [];
+        world.vehicles = [];
+        world.projectiles = [];
+        world.particles = [];
+
+        generateTerrain();
+
+        const westCapital = findIslandCenter(0);
+        const eastCapital = findIslandCenter(1);
+
+        world.civs = [
+          {
+            id: 0,
+            name: 'WEST',
+            primaryColor: [216, 68, 56],    // Warm Crimson / Terracotta
+            secondaryColor: [242, 184, 75], // Ochre Gold
+            age: 0,
+            deficit: 0,
+            wipedOut: false,
+            rebirthTimer: 0,
+            civilWarTimer: 0,
+            civilWarCooldown: 24 + Math.random() * 24,
+            capitalTile: westCapital,
+            buildings: [],
+            spawnTimer: 0,
+            tradeTimer: 4,
+            attackTimer: 5
+          },
+          {
+            id: 1,
+            name: 'EAST',
+            primaryColor: [56, 132, 224],   // Cobalt Blue
+            secondaryColor: [92, 226, 208], // Cyan / Silver
+            age: 0,
+            deficit: 0,
+            wipedOut: false,
+            rebirthTimer: 0,
+            civilWarTimer: 0,
+            civilWarCooldown: 28 + Math.random() * 26,
+            capitalTile: eastCapital,
+            buildings: [],
+            spawnTimer: 0,
+            tradeTimer: 5,
+            attackTimer: 6
+          }
+        ];
+
+        // Seed Stone Age starting camps & cavemen on both islands
+        for (let i = 0; i < 2; i++) {
+          const civ = world.civs[i];
+          const cap = civ.capitalTile;
+          if (cap) {
+            addBuilding(i, cap.x, cap.y, 'CAPITAL', 0);
+            spawnBuildingNearCapital(i, 'HOUSE', 0);
+            spawnBuildingNearCapital(i, 'HOUSE', 0);
+            for (let u = 0; u < 10; u++) {
+              spawnUnit(
+                i,
+                cap.x + (Math.random() - 0.5) * 3,
+                cap.y + (Math.random() - 0.5) * 3,
+                'WORKER',
+                0
+              );
+            }
+          }
+        }
+
+        if (!firstBoot) {
+          world.flashAlpha = 0.25;
+          world.flashColor = [220, 255, 210];
+        }
+        lastHudSecond = -1;
+      }
+
+      // ============================================================================
+      // 7. SIMULATION PROGRESSION & HISTORICAL PACING (EXACT 30-MIN LOOP)
+      // ============================================================================
+      function getAgeFromTime(t) {
+        for (let i = 0; i < AGES.length; i++) {
+          if (t >= AGES[i].start && t < AGES[i].end) {
+            const progress = (t - AGES[i].start) / (AGES[i].end - AGES[i].start);
+            return { index: i, progress: clamp(progress, 0, 1) };
+          }
+        }
+        return { index: AGES.length - 1, progress: 1.0 };
+      }
+
+      function updateSimulation(dt) {
+        world.elapsed += dt;
+
+        // Exact 30-minute autonomous loop reset at 1,800.0 seconds
+        if (world.elapsed >= CYCLE_DURATION) {
+          initCycle(false);
+          return;
+        }
+
+        const ageInfo = getAgeFromTime(world.elapsed);
+        world.ageIndex = ageInfo.index;
+        world.ageProgress = ageInfo.progress;
+
+        // Update each civilization's effective historical age (accounting for any wipeout deficit)
+        const baseHistoricalAge = Math.min(5, world.ageIndex);
+        for (let i = 0; i < 2; i++) {
+          const civ = world.civs[i];
+          if (civ.wipedOut) {
+            civ.rebirthTimer -= dt;
+            if (civ.rebirthTimer <= 0) {
+              // Arise from the ashes and rapidly regenerate up to the current historical progression
+              civ.wipedOut = false;
+              civ.deficit = Math.min(1, baseHistoricalAge);
+              civ.age = Math.max(0, baseHistoricalAge - civ.deficit);
+              const cap = civ.capitalTile;
+              cap.occupied = false;
+              addBuilding(i, cap.x, cap.y, 'CAPITAL', civ.age);
+              spawnBuildingNearCapital(i, 'HOUSE', civ.age);
+              spawnBuildingNearCapital(i, 'HOUSE', civ.age);
+              for (let u = 0; u < 10; u++) {
+                spawnUnit(i, cap.x + (Math.random() - 0.5) * 2, cap.y + (Math.random() - 0.5) * 2, 'WORKER', 0);
+              }
+              addShockwave(cap.x, cap.y, civ.secondaryColor, 2.2);
+            }
+          } else {
+            // Quickly catch back up to current historical age when regenerating after a wipeout
+            if (civ.deficit > 0 && Math.random() < dt * 0.14) {
+              civ.deficit = Math.max(0, civ.deficit - 1);
+            }
+            const targetAge = Math.max(0, baseHistoricalAge - civ.deficit);
+            civ.age = targetAge;
+
+            // Gradual era transition: slowly upgrade individual buildings rather than all at once
+            if (Math.random() < dt * 1.45) {
+              const lagBuilding = civ.buildings.find(b => !b.ruined && !b.collapsing && b.age < targetAge);
+              if (lagBuilding) {
+                lagBuilding.age = Math.min(targetAge, lagBuilding.age + 1);
+              }
+            }
+
+            // Periodic urban renewal: level and rebuild select buildings in a different size or type
+            if (civ.buildings.length > 4 && Math.random() < dt * 0.26) {
+              const candidates = civ.buildings.filter(b => !b.ruined && !b.collapsing && b.kind !== 'CAPITAL');
+              if (candidates.length > 0) {
+                const targetB = candidates[Math.floor(Math.random() * candidates.length)];
+                const bAge = targetB.age;
+                const bTx = targetB.tx;
+                const bTy = targetB.ty;
+                const idx = civ.buildings.indexOf(targetB);
+                if (idx !== -1) civ.buildings.splice(idx, 1);
+                const t = world.tiles[bTy]?.[bTx];
+                if (t) t.occupied = false;
+
+                let newKind = 'HOUSE';
+                const r = Math.random();
+                if (bAge >= 3 && (world.endingType === ENDING_CLIMATE ? r < 0.52 : r < 0.25)) newKind = 'INDUSTRY';
+                else if (bAge >= 2 && r < 0.42) newKind = 'TOWER';
+                else if (bAge >= 2 && r < 0.65) newKind = 'WORKSHOP';
+
+                const rebuilt = addBuilding(i, bTx, bTy, newKind, bAge);
+                if (rebuilt) {
+                  // Vary height/shape distinctly on rebuild
+                  rebuilt.variant = Math.random();
+                  rebuilt.heightScale = newKind === 'TOWER'
+                    ? 0.8 + rebuilt.variant * 0.55
+                    : newKind === 'INDUSTRY'
+                      ? 0.75 + rebuilt.variant * 0.45
+                      : 0.45 + rebuilt.variant * 0.65;
+                }
+              }
+            }
+          }
+        }
+
+        // Branch behavior between Main Historical Eras (0:00 - 27:45) and Climax/Recovery (27:45 - 30:00)
+        if (world.ageIndex <= 5) {
+          updateHistoricalEras(dt);
+          updateWeatherAndDisasters(dt);
+          updateMarineWildlife(dt);
+        } else if (world.ageIndex === 6) {
+          updateClimaxPhase(dt);
+          updateMarineWildlife(dt);
+        } else {
+          updateRecoveryPhase(dt);
+          updateMarineWildlife(dt);
+        }
+
+        updateShips(dt);
+        updateAircraft(dt);
+        updateVehicles(dt);
+        updateUnits(dt);
+        updateProjectiles(dt);
+        updateParticles(dt);
+        updateHudReadout();
+      }
+
+      /**
+       * Computes the majority building era across both civilizations so the top-left
+       * stage label reflects whichever age's architecture dominates at the moment.
+       */
+      function getMajorityBuildingAge() {
+        const counts = [0, 0, 0, 0, 0, 0];
+        let total = 0;
+        for (let i = 0; i < 2; i++) {
+          for (let j = 0; j < world.civs[i].buildings.length; j++) {
+            const b = world.civs[i].buildings[j];
+            if (!b.ruined && !b.collapsing) {
+              const a = clamp(b.age || 0, 0, 5);
+              counts[a]++;
+              total++;
+            }
+          }
+        }
+        if (total === 0) return Math.min(5, world.ageIndex);
+        let bestAge = Math.min(5, world.ageIndex);
+        let bestCount = -1;
+        for (let a = 0; a < counts.length; a++) {
+          if (counts[a] > bestCount) {
+            bestCount = counts[a];
+            bestAge = a;
+          }
+        }
+        return bestAge;
+      }
+
+      /**
+       * Updates the subtle top-left PSX backdrop text readout once per displayed second
+       */
+      function updateHudReadout() {
+        const remaining = Math.max(0, Math.ceil(CYCLE_DURATION - world.elapsed));
+        if (remaining === lastHudSecond) return;
+        lastHudSecond = remaining;
+
+        const mins = Math.floor(remaining / 60);
+        const secs = remaining % 60;
+        const mm = mins < 10 ? '0' + mins : '' + mins;
+        const ss = secs < 10 ? '0' + secs : '' + secs;
+        hudTimerEl.textContent = `${mm}:${ss}`;
+
+        // Determine human civilization stage label from the majority building era
+        const majorityAgeIdx = getMajorityBuildingAge();
+        let eraLabel = AGES[majorityAgeIdx] ? AGES[majorityAgeIdx].name : 'STONE AGE';
+        if (world.ageIndex === 6) {
+          if (world.endingType === ENDING_NUCLEAR) eraLabel = 'NUCLEAR WINTER';
+          else if (world.endingType === ENDING_CLIMATE) eraLabel = 'CLIMATE COLLAPSE';
+          else if (world.endingType === ENDING_EXODUS) eraLabel = 'SPACE EXODUS';
+        } else if (world.ageIndex === 7) {
+          eraLabel = 'EARTH RECOVERY';
+        }
+        hudEraEl.textContent = `ERA: ${eraLabel}`;
+
+        // Determine diplomatic state label
+        let relLabel = 'NEUTRAL';
+        if (world.endingType === ENDING_EXODUS && world.ageIndex >= 6) {
+          relLabel = 'UNITED';
+        } else if (world.relations >= 0.25) {
+          relLabel = 'UNITED';
+        } else if (world.relations <= -0.22) {
+          relLabel = 'HOSTILE';
+        }
+        hudRelationsEl.textContent = `RELATIONS: ${relLabel}`;
+      }
+
+      function updateHistoricalEras(dt) {
+        const anyWipedOut = world.civs[0].wipedOut || world.civs[1].wipedOut;
+
+        // 1. Unstable Diplomacy Drift: frequent shifts, hostile periods slightly more common & lasting slightly longer
+        if (anyWipedOut) {
+          // Enforce a neutral cooldown window so the wiped-out island is left alone to regenerate
+          world.relations = lerp(world.relations, 0.0, dt * 0.45);
+          world.relationTarget = 0.05;
+          world.relationTimer = 14 + Math.random() * 8;
+        } else {
+          world.relationTimer -= dt;
+          if (world.relationTimer <= 0) {
+            const r = Math.random();
+            if (r < 0.48) {
+              // Hostile bias & slightly longer hostile duration
+              world.relationTarget = -0.35 - Math.random() * 0.65;
+              world.relationTimer = 7.5 + Math.random() * 8.5;
+            } else if (r < 0.76) {
+              // Neutral period (shorter/unstable)
+              world.relationTarget = (Math.random() - 0.5) * 0.36;
+              world.relationTimer = 4.5 + Math.random() * 5.0;
+            } else {
+              // United / allied period (shorter/unstable)
+              world.relationTarget = 0.35 + Math.random() * 0.65;
+              world.relationTimer = 4.5 + Math.random() * 5.5;
+            }
+          }
+          const lerpSpeed = world.relationTarget < -0.22 ? 0.28 : 0.36;
+          world.relations = lerp(world.relations, world.relationTarget, dt * lerpSpeed);
+        }
+
+        // Track harmony in the Information/Near-Future age (23:00 - 27:45)
+        if (world.ageIndex === 5 && world.relations > 0.45) {
+          world.harmonyStreak += dt * 2.0;
+        } else if (world.relations < 0) {
+          world.harmonyStreak = Math.max(0, world.harmonyStreak - dt);
+        }
+
+        // 2. Gradual Industrial/Modern Environmental Impact (stronger if destined for Climate Extinction)
+        if (world.ageIndex >= 3) {
+          const climateDestinyBoost = world.endingType === ENDING_CLIMATE ? 1.75 : 0.75;
+          const warFactor = world.relations < 0 ? 1.25 : 0.9;
+          const targetPollution = clamp(
+            ((world.elapsed - 750) / 1050) * 0.58 * warFactor * climateDestinyBoost,
+            0,
+            world.endingType === ENDING_CLIMATE ? 0.85 : 0.45
+          );
+          world.pollution = lerp(world.pollution, targetPollution, dt * 0.14);
+        }
+
+        // 3. Civilization Growth, Building Construction, Trade, Civil War & Warfare
+        for (let i = 0; i < 2; i++) {
+          const civ = world.civs[i];
+          if (civ.wipedOut) continue;
+
+          // If opposing continent becomes hostile, immediately end any internal civil war and unite against them
+          if (world.relations <= -0.22 && civ.civilWarTimer > 0) {
+            civ.civilWarTimer = 0;
+            world.units.forEach(u => {
+              if (u.owner === i) u.faction = 0;
+            });
+          } else if (civ.civilWarTimer > 0) {
+            civ.civilWarTimer -= dt;
+            if (civ.civilWarTimer <= 0) {
+              world.units.forEach(u => {
+                if (u.owner === i) u.faction = 0;
+              });
+            }
+          } else {
+            civ.civilWarCooldown -= dt;
+            // Rare intra-continent civil war when not hostile toward the other continent
+            if (civ.civilWarCooldown <= 0 && world.relations > -0.22 && civ.buildings.length >= 4) {
+              civ.civilWarCooldown = 28 + Math.random() * 26;
+              if (Math.random() < 0.35) {
+                civ.civilWarTimer = 7.5 + Math.random() * 5.0;
+                const myUnits = world.units.filter(u => u.owner === i && !u.collapsed);
+                myUnits.forEach((u, idx) => {
+                  u.faction = idx % 2 === 0 ? 1 : 0;
+                });
+              }
+            }
+          }
+
+          // Ensure capital stands
+          const hasCap = civ.buildings.some(b => b.kind === 'CAPITAL' && !b.ruined && !b.collapsing);
+          if (!hasCap && civ.capitalTile) {
+            civ.capitalTile.occupied = false;
+            addBuilding(i, civ.capitalTile.x, civ.capitalTile.y, 'CAPITAL', civ.age);
+          }
+
+          // Count total buildable land tiles on this island so Medieval+ eras cover ~90% of the landmass
+          let islandLandCount = 0;
+          for (let y = 0; y < GRID_H; y++) {
+            for (let x = 0; x < GRID_W; x++) {
+              const t = world.tiles[y][x];
+              if (t.ownerIsland === i && t.height >= 0.27) islandLandCount++;
+            }
+          }
+
+          // Grow city structures based on era progression:
+          // Stone (0) & Bronze (1): modest settlements; Medieval (2)+: evenly spaced districts with green clearings (~52%-62%)
+          let desiredBuildings;
+          if (civ.age === 0) {
+            desiredBuildings = 4 + Math.floor(world.ageProgress * 3);
+          } else if (civ.age === 1) {
+            desiredBuildings = 9 + Math.floor(world.ageProgress * 9);
+          } else {
+            const fillRatio = clamp(0.52 + (civ.age - 2) * 0.025 + world.ageProgress * 0.02, 0.52, 0.62);
+            desiredBuildings = Math.max(14, Math.floor(islandLandCount * fillRatio));
+          }
+
+          const activeBuildings = civ.buildings.filter(b => !b.ruined && !b.collapsing);
+          const buildRate = civ.age >= 2 ? 4.5 : 0.65;
+          const spawnsThisTick = civ.age >= 2 ? Math.min(2, Math.ceil((desiredBuildings - activeBuildings.length) * 0.06)) : 1;
+
+          for (let s = 0; s < spawnsThisTick; s++) {
+            if (activeBuildings.length + s < desiredBuildings && Math.random() < dt * buildRate) {
+              let kind = 'HOUSE';
+              const r = Math.random();
+              const isClimateDoom = world.endingType === ENDING_CLIMATE;
+              const industryChance = civ.age >= 4 && isClimateDoom ? 0.56 : 0.24;
+              if (civ.age >= 1 && !activeBuildings.some(b => b.kind === 'PORT')) kind = 'PORT';
+              else if (civ.age >= 3 && r < industryChance) kind = 'INDUSTRY';
+              else if (civ.age >= 2 && r < industryChance + 0.14) kind = 'TOWER';
+              else if (civ.age >= 2 && r < industryChance + 0.34) kind = 'WORKSHOP';
+              spawnBuildingNearCapital(i, kind, civ.age);
+            }
+          }
+
+          // In Medieval Age and beyond, preserve small groves in the green clearings (~16-22 trees per island)
+          if (civ.age >= 2) {
+            const islandTrees = world.trees.filter(tr => world.tiles[tr.ty]?.[tr.tx]?.ownerIsland === i);
+            if (islandTrees.length > 20 && Math.random() < dt * 2.2) {
+              const victim = islandTrees[Math.floor(Math.random() * islandTrees.length)];
+              const idx = world.trees.indexOf(victim);
+              if (idx !== -1) world.trees.splice(idx, 1);
+            }
+          }
+
+          // Replenish population (2x pace)
+          civ.spawnTimer -= dt;
+          const maxPop = 16 + civ.age * 4;
+          const myUnits = world.units.filter(u => u.owner === i && !u.collapsed);
+          if (civ.spawnTimer <= 0 && myUnits.length < maxPop) {
+            civ.spawnTimer = 1.6;
+            const spawnTile = findRandomIslandTile(i);
+            if (spawnTile) {
+              spawnUnit(i, spawnTile.x, spawnTile.y, Math.random() < 0.35 ? 'SOLDIER' : 'WORKER', 0);
+            }
+          }
+
+          // Spawn land vehicles/carts in Bronze Age and beyond
+          if (civ.age >= 1) {
+            const myVehicles = world.vehicles.filter(v => v.owner === i);
+            const maxVehicles = Math.min(7, civ.age + 1);
+            if (myVehicles.length < maxVehicles && Math.random() < dt * 0.45) {
+              spawnVehicle(i, civ.age);
+            }
+          }
+
+          // Positive Relations -> Peaceful Cross-Sea Trade Ships & Intermingling Citizens
+          civ.tradeTimer -= dt;
+          if (world.relations > 0.25 && civ.tradeTimer <= 0 && !world.civs[1 - i].wipedOut) {
+            civ.tradeTimer = 3.8 + Math.random() * 3.8;
+            const myTradeShips = world.ships.filter(s => s.owner === i && s.role === 'TRADE');
+            if (myTradeShips.length < 3) {
+              spawnShip(i, 'TRADE', civ.age);
+            }
+            // Send citizens across to the other continent to intermingle when united
+            const foreignUnits = world.units.filter(u => u.owner === i && u.visiting);
+            if (foreignUnits.length < 6) {
+              const destTile = findRandomIslandTile(1 - i);
+              if (destTile) {
+                spawnUnit(i, destTile.x, destTile.y, 'WORKER', 0, true);
+              }
+            }
+          }
+
+          // Negative Relations -> Naval Warfare, Amphibious Raids, Modern Aerial Jets/Bombers & Conventional ICBMs
+          civ.attackTimer -= dt;
+          if (!anyWipedOut && world.relations < -0.22 && civ.attackTimer <= 0 && !world.civs[1 - i].wipedOut) {
+            civ.attackTimer = 3.8 + Math.random() * 4.0;
+            const myWarShips = world.ships.filter(s => s.owner === i && s.role === 'WAR');
+            if (myWarShips.length < 6) {
+              spawnShip(i, 'WAR', civ.age);
+            }
+
+            // Mini aerial jet dogfights and stealth-bomber attacks when at least one continent is in Modern+ age
+            if (civ.age >= 4) {
+              const myAircraft = world.aircraft.filter(a => a.owner === i);
+              if (myAircraft.length < 3 && Math.random() < 0.55) {
+                const isStealthBomber = Math.random() < 0.34;
+                spawnAircraft(i, isStealthBomber ? 'BOMBER' : 'FIGHTER', civ.age);
+              }
+            }
+
+            // In Modern Age (4) and Future Age (5), rarely launch a conventional ICBM during war
+            if (civ.age >= 4 && Math.random() < 0.24) {
+              const enemyCiv = world.civs[1 - i];
+              const enemyTargets = enemyCiv.buildings.filter(b => !b.ruined && !b.collapsing);
+              const start = civ.capitalTile;
+              const targetB = enemyTargets.length > 0
+                ? enemyTargets[Math.floor(Math.random() * enemyTargets.length)]
+                : enemyCiv.capitalTile;
+
+              if (start && targetB) {
+                world.projectiles.push({
+                  type: 'CONVENTIONAL_ICBM',
+                  owner: i,
+                  x: start.x,
+                  y: start.y,
+                  z: 4,
+                  startX: start.x,
+                  startY: start.y,
+                  targetX: targetB.tx !== undefined ? targetB.tx : targetB.x,
+                  targetY: targetB.ty !== undefined ? targetB.ty : targetB.y,
+                  progress: 0,
+                  speed: 0.34 + Math.random() * 0.1
+                });
+              }
+            }
+          }
+        }
+      }
+
+      /**
+       * Weather patterns (rain, lightning storms, snow) and rare natural disasters (tornado, tsunami)
+       */
+      function updateWeatherAndDisasters(dt) {
+        const w = world.weather;
+        w.lightningFlash = Math.max(0, w.lightningFlash - dt * 3.5);
+        w.timer -= dt;
+
+        if (w.type !== 'CLEAR') {
+          if (w.type === 'STORM' && Math.random() < dt * 1.4) {
+            w.lightningFlash = 0.45;
+            const strikeX = w.targetIsland === 0 ? 6 + Math.random() * 11 : 28 + Math.random() * 11;
+            const strikeY = 14 + Math.random() * 18;
+            addSparkle(strikeX, strikeY, [220, 240, 255]);
+          } else if (w.type === 'TORNADO') {
+            w.x += Math.sin(world.elapsed * 2.1) * 2.2 * dt;
+            w.y += Math.cos(world.elapsed * 1.7) * 2.0 * dt;
+            // Tornado devastates nearby buildings and humans
+            for (let i = 0; i < 2; i++) {
+              const civ = world.civs[i];
+              civ.buildings.forEach(b => {
+                if (!b.ruined && !b.collapsing && dist2D(b.tx, b.ty, w.x, w.y) < 1.5 && Math.random() < dt * 1.6) {
+                  destroyBuilding(civ, b);
+                }
+              });
+            }
+            world.units.forEach(u => {
+              if (!u.collapsed && dist2D(u.x, u.y, w.x, w.y) < 1.8 && Math.random() < dt * 2.2) {
+                u.collapsed = true;
+              }
+            });
+          } else if (w.type === 'TSUNAMI') {
+            const dir = w.targetIsland === 0 ? -1 : 1;
+            w.x += dir * 6.5 * dt;
+            // Tsunami sweeps across coastal/lowland areas, devastating humans and infrastructure
+            const targetCiv = world.civs[w.targetIsland];
+            if (targetCiv) {
+              targetCiv.buildings.forEach(b => {
+                if (!b.ruined && !b.collapsing && Math.abs(b.tx - w.x) < 1.8 && Math.random() < dt * 2.4) {
+                  destroyBuilding(targetCiv, b);
+                }
+              });
+            }
+            world.units.forEach(u => {
+              if (!u.collapsed && u.owner === w.targetIsland && Math.abs(u.x - w.x) < 2.2 && Math.random() < dt * 2.8) {
+                u.collapsed = true;
+              }
+            });
+          }
+
+          if (w.timer <= 0) {
+            w.type = 'CLEAR';
+            w.timer = 16 + Math.random() * 18;
+          }
+          return;
+        }
+
+        if (w.timer <= 0) {
+          const roll = Math.random();
+          const island = Math.random() < 0.5 ? 0 : 1;
+          w.targetIsland = island;
+
+          if (roll < 0.012) {
+            // Exceedingly rare tsunami
+            w.type = 'TSUNAMI';
+            w.timer = 5.5;
+            w.x = island === 0 ? 19.5 : 25.5;
+            w.y = 22.5;
+            addShockwave(w.x, w.y, [140, 220, 255], 5.5);
+          } else if (roll < 0.065) {
+            // Relatively rare tornado
+            w.type = 'TORNADO';
+            w.timer = 7.0;
+            w.x = island === 0 ? 11 + (Math.random() - 0.5) * 6 : 34 + (Math.random() - 0.5) * 6;
+            w.y = 22.5 + (Math.random() - 0.5) * 6;
+          } else if (roll < 0.36) {
+            w.type = 'RAIN';
+            w.timer = 8.0 + Math.random() * 6.0;
+          } else if (roll < 0.62) {
+            w.type = 'STORM';
+            w.timer = 7.5 + Math.random() * 5.5;
+          } else {
+            w.type = 'SNOW';
+            w.timer = 8.0 + Math.random() * 6.0;
+          }
+        }
+      }
+
+      /**
+       * Small whales and dolphins breaching & diving in the water unless polluted/climate-doomed
+       */
+      function updateMarineWildlife(dt) {
+        const pollutedSea = world.pollution > 0.35 || world.endingType === ENDING_CLIMATE;
+        if (pollutedSea) {
+          world.wildlife = [];
+          return;
+        }
+
+        if (world.wildlife.length < 3 && Math.random() < dt * 0.28) {
+          const isWhale = Math.random() < 0.38;
+          world.wildlife.push({
+            kind: isWhale ? 'WHALE' : 'DOLPHIN',
+            x: 20.5 + Math.random() * 4.5,
+            y: 12 + Math.random() * 22,
+            vx: (Math.random() - 0.5) * 0.6,
+            vy: (Math.random() - 0.5) * 1.1,
+            phase: 0,
+            duration: isWhale ? 3.2 : 2.2
+          });
+        }
+
+        for (let i = world.wildlife.length - 1; i >= 0; i--) {
+          const m = world.wildlife[i];
+          m.phase += dt / m.duration;
+          m.x += m.vx * dt;
+          m.y += m.vy * dt;
+          if (m.phase >= 1.0) {
+            world.wildlife.splice(i, 1);
+          }
+        }
+      }
+
+      // ============================================================================
+      // 8. CLIMAX PHASE (27:45 - 28:45): NUCLEAR, CLIMATE, OR 1/100 WARP-HOLE EXODUS
+      // ============================================================================
+      function updateClimaxPhase(dt) {
+        if (!world.endingType) {
+          // Very rare 1-in-100 (1%) chance for united technological & social space exodus
+          const roll = Math.random();
+          if (roll < 0.01) {
+            world.endingType = ENDING_EXODUS;
+            world.relations = 1.0;
+          } else if (world.relations < -0.15 || (world.relations <= 0.15 && Math.random() < 0.5)) {
+            world.endingType = ENDING_NUCLEAR;
+          } else {
+            world.endingType = ENDING_CLIMATE;
+          }
+          world.endingTimer = 0;
+        }
+
+        world.endingTimer += dt;
+
+        if (world.endingType === ENDING_NUCLEAR) {
+          // Relations plunge to -1.0; ICBM salvos followed by one final simultaneous dual-nuke launch
+          world.relations = lerp(world.relations, -1.0, dt * 1.0);
+
+          // Phase 1 (0s - 25s): Conventional ICBM salvos soften both islands
+          if (world.endingTimer < 25 && Math.random() < dt * 2.2) {
+            const launcher = Math.random() < 0.5 ? 0 : 1;
+            const targetCiv = world.civs[1 - launcher];
+            const start = world.civs[launcher].capitalTile;
+            const targetB = targetCiv.buildings[Math.floor(Math.random() * targetCiv.buildings.length)] || targetCiv.capitalTile;
+
+            if (start && targetB) {
+              world.projectiles.push({
+                type: 'ICBM',
+                owner: launcher,
+                x: start.x,
+                y: start.y,
+                z: 4,
+                startX: start.x,
+                startY: start.y,
+                targetX: targetB.tx !== undefined ? targetB.tx : targetB.x,
+                targetY: targetB.ty !== undefined ? targetB.ty : targetB.y,
+                progress: 0,
+                speed: 0.36 + Math.random() * 0.12
+              });
+            }
+          }
+
+          // Phase 2 (~27s): One final simultaneous launch of actual strategic nukes from BOTH islands
+          if (world.endingTimer >= 27 && !world.finalNukesLaunched) {
+            world.finalNukesLaunched = true;
+            for (let launcher = 0; launcher < 2; launcher++) {
+              const targetCiv = world.civs[1 - launcher];
+              const start = world.civs[launcher].capitalTile || { x: launcher === 0 ? 11 : 34, y: 23 };
+              const target = targetCiv.capitalTile || { x: launcher === 0 ? 34 : 11, y: 23 };
+              world.projectiles.push({
+                type: 'FINAL_NUKE',
+                owner: launcher,
+                x: start.x,
+                y: start.y,
+                z: 5,
+                startX: start.x,
+                startY: start.y,
+                targetX: target.x,
+                targetY: target.y,
+                progress: 0,
+                speed: 0.22 // High-arc strategic trajectory (~4.5s flight time)
+              });
+            }
+          }
+
+          if (world.endingTimer > 11) {
+            world.radiation = clamp((world.endingTimer - 11) / 32, 0, 1.0);
+            world.pollution = clamp(world.pollution + dt * 0.03, 0, 0.85);
+            // Fall radioactive ash
+            if (Math.random() < 0.65) {
+              world.particles.push({
+                x: Math.random() * GRID_W,
+                y: Math.random() * GRID_H,
+                z: 45 + Math.random() * 20,
+                vx: (Math.random() - 0.5) * 0.4,
+                vy: (Math.random() - 0.5) * 0.4,
+                vz: -6 - Math.random() * 4,
+                life: 5,
+                maxLife: 5,
+                size: 1,
+                color: [185, 180, 170]
+              });
+            }
+          }
+
+          // Ensure complete extinction after final dual-nuke impacts
+          if (world.endingTimer > 35) {
+            world.units.forEach(u => { u.collapsed = true; });
+            world.civs.forEach(c => c.buildings.forEach(b => { b.ruined = true; }));
+          }
+
+        } else if (world.endingType === ENDING_CLIMATE) {
+          // Runaway greenhouse pollution: thick yellowish smog, rising sea levels, withering nature
+          world.pollution = clamp(world.pollution + dt * 0.038, 0, 1.0);
+          world.seaLevelOffset = lerp(world.seaLevelOffset, 0.085, dt * 0.06);
+
+          // Wither trees into dead timber
+          if (world.trees.length > 0 && Math.random() < dt * 3.0) {
+            const tr = world.trees[Math.floor(Math.random() * world.trees.length)];
+            tr.health -= 0.4;
+            if (tr.health <= 0) {
+              world.trees.splice(world.trees.indexOf(tr), 1);
+            }
+          }
+
+          // Humanity gradually succumbs to ecological collapse & buildings slowly crumble
+          if (world.endingTimer > 16) {
+            world.units.forEach(u => {
+              if (!u.collapsed && Math.random() < dt * 0.28) {
+                u.collapsed = true;
+              }
+            });
+            world.civs.forEach(civ => {
+              civ.buildings.forEach(b => {
+                if (!b.ruined && !b.collapsing && Math.random() < dt * 0.14) {
+                  b.collapsing = true;
+                  b.collapseProgress = 0;
+                }
+                if (b.collapsing && !b.ruined) {
+                  b.collapseProgress = (b.collapseProgress || 0) + dt * 0.35;
+                  if (b.collapseProgress >= 1.0) {
+                    b.collapsing = false;
+                    b.ruined = true;
+                  }
+                }
+              });
+            });
+          }
+
+        } else if (world.endingType === ENDING_EXODUS) {
+          // Rare 1/100 United Space Exodus via Gravitational Warp-Hole
+          world.relations = 1.0;
+          world.pollution = lerp(world.pollution, 0.1, dt * 0.12);
+          world.warpHoleScale = lerp(world.warpHoleScale, 1.0, dt * 0.24);
+          world.warpHoleAngle += dt * 1.4;
+
+          // Citizens board starships & launch toward the safe warp-hole above the central sea
+          if (world.endingTimer > 6 && world.endingTimer < 50 && Math.random() < dt * 2.8) {
+            const owner = Math.random() < 0.5 ? 0 : 1;
+            const civ = world.civs[owner];
+            const b = civ.buildings[Math.floor(Math.random() * civ.buildings.length)] || civ.capitalTile;
+            if (b) {
+              // Remove a citizen as they board the starship
+              const passenger = world.units.find(u => u.owner === owner && !u.collapsed);
+              if (passenger) {
+                world.units.splice(world.units.indexOf(passenger), 1);
+              }
+              world.projectiles.push({
+                type: 'STARSHIP',
+                owner,
+                x: b.tx !== undefined ? b.tx : b.x,
+                y: b.ty !== undefined ? b.ty : b.y,
+                z: 4,
+                startX: b.tx !== undefined ? b.tx : b.x,
+                startY: b.ty !== undefined ? b.ty : b.y,
+                targetX: 22.5 + (Math.random() - 0.5) * 1.5,
+                targetY: 22.5 + (Math.random() - 0.5) * 1.5,
+                progress: 0,
+                speed: 0.36
+              });
+            }
+          }
+
+          // After departure, empty buildings slowly crumble across the land
+          if (world.endingTimer > 30) {
+            world.civs.forEach(civ => {
+              civ.buildings.forEach(b => {
+                if (!b.ruined && !b.collapsing && Math.random() < dt * 0.16) {
+                  b.collapsing = true;
+                  b.collapseProgress = 0;
+                }
+                if (b.collapsing && !b.ruined) {
+                  b.collapseProgress = (b.collapseProgress || 0) + dt * 0.35;
+                  if (b.collapseProgress >= 1.0) {
+                    b.collapsing = false;
+                    b.ruined = true;
+                  }
+                }
+              });
+            });
+          }
+
+          // By end of climax, all humans have departed Earth
+          if (world.endingTimer > 48) {
+            world.units = [];
+            world.ships = [];
+            world.vehicles = [];
+          }
+        }
+      }
+
+      // ============================================================================
+      // 9. EARTH RECOVERY PHASE (28:45 - 30:00): HEALING & RECLAIMING RUINS
+      // ============================================================================
+      function updateRecoveryPhase(dt) {
+        // Clear any leftover active entities
+        world.units = [];
+        world.ships = [];
+        world.vehicles = [];
+
+        // Close warp-hole smoothly if Exodus occurred
+        world.warpHoleScale = lerp(world.warpHoleScale, 0, dt * 0.36);
+        world.warpHoleAngle += dt * 1.0;
+
+        // Heal atmosphere, radiation, and sea level back to pristine green
+        world.pollution = lerp(world.pollution, 0, dt * 0.14);
+        world.radiation = lerp(world.radiation, 0, dt * 0.14);
+        world.seaLevelOffset = lerp(world.seaLevelOffset, 0, dt * 0.14);
+
+        // Crumble abandoned/destroyed buildings and overgrow them with vines & trees
+        world.civs.forEach(civ => {
+          civ.buildings.forEach(b => {
+            b.ruined = true;
+            b.overgrowth = clamp((b.overgrowth || 0) + dt * 0.07, 0, 1.0);
+          });
+        });
+
+        // Heal scorched earth tiles
+        for (let y = 0; y < GRID_H; y++) {
+          for (let x = 0; x < GRID_W; x++) {
+            const t = world.tiles[y][x];
+            if (t.scorched > 0) {
+              t.scorched = Math.max(0, t.scorched - dt * 0.08);
+            }
+            if (t.road && Math.random() < dt * 0.08) {
+              t.road = false;
+            }
+          }
+        }
+
+        // Regrow lush forests across both islands
+        if (world.trees.length < 95 && Math.random() < dt * 9.0) {
+          spawnForests(world.trees.length + 1);
+        }
+      }
+
+      // ============================================================================
+      // 10. BUILDINGS, UNITS, SHIPS, VEHICLES & COMBAT MECHANICS
+      // ============================================================================
+      function addBuilding(owner, tx, ty, kind, age) {
+        const tile = world.tiles[ty]?.[tx];
+        if (!tile || tile.occupied) return null;
+        tile.occupied = true;
+
+        // Clear any tree on this tile
+        world.trees = world.trees.filter(tr => !(tr.tx === tx && tr.ty === ty));
+
+        // Deterministic architectural diversity (varied heights, widths, and styles per building)
+        const variant = hash2D(tx, ty, world.seed + 31);
+        const heightScale = kind === 'CAPITAL'
+          ? 1.0
+          : kind === 'TOWER'
+            ? 0.85 + variant * 0.45
+            : kind === 'INDUSTRY'
+              ? 0.78 + variant * 0.35
+              : 0.55 + variant * 0.55; // Houses & workshops range from low cottages/townhomes to mid-rises
+
+        const b = {
+          owner,
+          tx,
+          ty,
+          kind,
+          age,
+          variant,
+          heightScale,
+          hp: kind === 'CAPITAL' ? 220 : kind === 'TOWER' ? 140 : 90,
+          ruined: false,
+          overgrowth: 0,
+          smokeTimer: Math.random() * 2
+        };
+        world.civs[owner].buildings.push(b);
+
+        // Connect roads to capital in Bronze Age and beyond
+        const cap = world.civs[owner].capitalTile;
+        if (cap && age >= 1 && kind !== 'CAPITAL') {
+          carveRoad(cap.x, cap.y, tx, ty);
+        }
+        return b;
+      }
+
+      function spawnBuildingNearCapital(owner, kind, age) {
+        const civ = world.civs[owner];
+        if (!civ.capitalTile) return;
+        const cx = civ.capitalTile.x;
+        const cy = civ.capitalTile.y;
+
+        if (kind === 'PORT') {
+          const coast = findCoastalTile(owner);
+          if (coast && !coast.occupied) {
+            addBuilding(owner, coast.x, coast.y, 'PORT', age);
+          }
+          return;
+        }
+
+        // In Medieval Age and beyond, expand across the island with organic green clearings and breathable spacing
+        const maxRadius = age >= 2 ? 22 : age === 1 ? 11 : 6;
+        const candidates = [];
+
+        for (let y = 2; y < GRID_H - 2; y++) {
+          for (let x = 2; x < GRID_W - 2; x++) {
+            const tile = world.tiles[y][x];
+            if (tile.ownerIsland === owner && tile.height >= 0.27 && !tile.occupied) {
+              const d = Math.hypot(x - cx, y - cy);
+              if (d <= maxRadius) {
+                // Organic multi-pocket green clearings using low-frequency noise so islands aren't one solid block
+                const clearingNoise = valueNoise(x * 0.36, y * 0.36, world.seed + owner * 53);
+                const isGreenClearing = age >= 2 && clearingNoise > 0.66 && d > 3.2;
+                const isOuterPatch = tile.height < 0.30 && ((x * 5 + y * 11) % 4 === 0);
+
+                // Count orthogonal neighbors to preserve small alleys/gaps so humans remain visible
+                let orthoNeighbors = 0;
+                if (world.tiles[y - 1]?.[x]?.occupied) orthoNeighbors++;
+                if (world.tiles[y + 1]?.[x]?.occupied) orthoNeighbors++;
+                if (world.tiles[y]?.[x - 1]?.occupied) orthoNeighbors++;
+                if (world.tiles[y]?.[x + 1]?.occupied) orthoNeighbors++;
+
+                if (!isGreenClearing && (age < 2 || !isOuterPatch) && orthoNeighbors <= 2) {
+                  candidates.push({ tile, d, orthoNeighbors });
+                }
+              }
+            }
+          }
+        }
+
+        if (candidates.length === 0) return;
+
+        // Prefer expanding outward organically while favoring spots with fewer immediate neighbors
+        candidates.sort((a, b) => (a.d + a.orthoNeighbors * 1.4) - (b.d + b.orthoNeighbors * 1.4));
+        const poolSize = Math.max(1, Math.min(candidates.length, age >= 2 ? 14 : 6));
+        const chosen = candidates[Math.floor(Math.random() * poolSize)].tile;
+        addBuilding(owner, chosen.x, chosen.y, kind, age);
+      }
+
+      function carveRoad(x0, y0, x1, y1) {
+        let cx = x0;
+        let cy = y0;
+        let steps = 0;
+        while ((cx !== x1 || cy !== y1) && steps < 30) {
+          steps++;
+          if (Math.abs(x1 - cx) > Math.abs(y1 - cy)) {
+            cx += Math.sign(x1 - cx);
+          } else {
+            cy += Math.sign(y1 - cy);
+          }
+          const t = world.tiles[cy]?.[cx];
+          if (t && t.ownerIsland !== -1) {
+            t.road = true;
+          }
+        }
+      }
+
+      function spawnUnit(owner, x, y, role) {
+        const tx = clamp(Math.round(x), 1, GRID_W - 2);
+        const ty = clamp(Math.round(y), 1, GRID_H - 2);
+        world.units.push({
+          owner,
+          role, // 'WORKER' or 'SOLDIER'
+          x: tx,
+          y: ty,
+          targetX: tx,
+          targetY: ty,
+          hp: role === 'SOLDIER' ? 45 : 25,
+          attackCooldown: 0,
+          walkPhase: Math.random() * Math.PI * 2,
+          collapsed: false,
+          collapseTimer: 0
+        });
+      }
+
+      function spawnVehicle(owner, age) {
+        const civ = world.civs[owner];
+        if (!civ.capitalTile) return;
+        world.vehicles.push({
+          owner,
+          age,
+          x: civ.capitalTile.x,
+          y: civ.capitalTile.y,
+          targetX: civ.capitalTile.x,
+          targetY: civ.capitalTile.y,
+          speed: age >= 5 ? 3.2 : age >= 3 ? 2.2 : 1.1
+        });
+      }
+
+      function spawnShip(owner, role, age) {
+        const coast = findCoastalTile(owner);
+        if (!coast) return;
+        // Nudge into adjacent water tile
+        const waterX = owner === 0 ? coast.x + 1.5 : coast.x - 1.5;
+        const waterY = coast.y;
+
+        const targetCiv = world.civs[1 - owner];
+        const targetCoast = findCoastalTile(1 - owner);
+        if (!targetCoast) return;
+
+        world.ships.push({
+          owner,
+          role, // 'TRADE', 'WAR', or 'EVAC'
+          age,
+          x: waterX,
+          y: waterY,
+          homeX: waterX,
+          homeY: waterY,
+          destX: owner === 0 ? targetCoast.x - 1.2 : targetCoast.x + 1.2,
+          destY: targetCoast.y,
+          returning: false,
+          passengers: 0,
+          hp: role === 'WAR' ? 85 + age * 20 : 50
+        });
+      }
+
+      function spawnExtractionBoat(owner, coastX, coastY, age) {
+        const homeCoast = findCoastalTile(owner);
+        const homeX = homeCoast ? (owner === 0 ? homeCoast.x + 1.5 : homeCoast.x - 1.5) : (owner === 0 ? 15 : 30);
+        const homeY = homeCoast ? homeCoast.y : 23;
+        const startX = owner === 0 ? coastX + 1.4 : coastX - 1.4;
+        world.ships.push({
+          owner,
+          role: 'EVAC',
+          age,
+          x: startX,
+          y: coastY,
+          homeX,
+          homeY,
+          destX: homeX,
+          destY: homeY,
+          returning: true,
+          passengers: 1,
+          hp: 60
+        });
+      }
+
+      function spawnUnit(owner, x, y, role, faction = 0, visiting = false) {
+        const tx = clamp(Math.round(x), 1, GRID_W - 2);
+        const ty = clamp(Math.round(y), 1, GRID_H - 2);
+        world.units.push({
+          owner,
+          faction,
+          visiting,
+          role, // 'WORKER' or 'SOLDIER'
+          x: tx,
+          y: ty,
+          targetX: tx,
+          targetY: ty,
+          hp: role === 'SOLDIER' ? 45 : 25,
+          attackCooldown: 0,
+          walkPhase: Math.random() * Math.PI * 2,
+          collapsed: false,
+          collapseTimer: 0
+        });
+      }
+
+      function spawnAircraft(owner, role, age) {
+        const startX = owner === 0 ? 9 : 36;
+        const startY = 18 + Math.random() * 10;
+        const targetX = owner === 0 ? 33 : 12;
+        const targetY = 18 + Math.random() * 10;
+        world.aircraft.push({
+          owner,
+          role, // 'FIGHTER' or 'BOMBER'
+          age,
+          x: startX,
+          y: startY,
+          z: role === 'BOMBER' ? 16 : 19,
+          targetX,
+          targetY,
+          fireCooldown: 0.6,
+          life: 9.0
+        });
+      }
+
+      function updateAircraft(dt) {
+        for (let i = world.aircraft.length - 1; i >= 0; i--) {
+          const a = world.aircraft[i];
+          a.life -= dt;
+          a.fireCooldown = Math.max(0, a.fireCooldown - dt);
+          if (a.life <= 0) {
+            world.aircraft.splice(i, 1);
+            continue;
+          }
+
+          if (a.role === 'FIGHTER') {
+            // Dogfight rival aircraft if present, otherwise patrol enemy airspace
+            const rival = world.aircraft.find(other => other.owner !== a.owner);
+            const gx = rival ? rival.x : a.targetX;
+            const gy = rival ? rival.y : a.targetY;
+            const d = dist2D(a.x, a.y, gx, gy);
+            if (d > 0.4) {
+              a.x += ((gx - a.x) / d) * 6.2 * dt;
+              a.y += ((gy - a.y) / d) * 6.2 * dt;
+            }
+            if (rival && d < 5.5 && a.fireCooldown <= 0) {
+              a.fireCooldown = 0.7;
+              fireWeapon(a.owner, a.x, a.y, rival.x, rival.y, 5);
+            }
+          } else {
+            // Stealth bomber run over enemy structures
+            const d = dist2D(a.x, a.y, a.targetX, a.targetY);
+            if (d > 0.5) {
+              a.x += ((a.targetX - a.x) / d) * 4.4 * dt;
+              a.y += ((a.targetY - a.y) / d) * 4.4 * dt;
+            } else {
+              a.targetX = a.owner === 0 ? 10 : 35;
+            }
+            if (a.fireCooldown <= 0) {
+              a.fireCooldown = 1.4;
+              const enemyCiv = world.civs[1 - a.owner];
+              const targetB = enemyCiv?.buildings.find(b => !b.ruined && !b.collapsing);
+              if (targetB) {
+                world.projectiles.push({
+                  type: 'SHELL',
+                  owner: a.owner,
+                  x: a.x,
+                  y: a.y,
+                  z: a.z,
+                  startX: a.x,
+                  startY: a.y,
+                  targetX: targetB.tx,
+                  targetY: targetB.ty,
+                  progress: 0,
+                  speed: 2.6
+                });
+              }
+            }
+          }
+        }
+      }
+
+      function updateVehicles(dt) {
+        for (let i = world.vehicles.length - 1; i >= 0; i--) {
+          const v = world.vehicles[i];
+          const civ = world.civs[v.owner];
+          if (civ.wipedOut) {
+            world.vehicles.splice(i, 1);
+            continue;
+          }
+
+          const d = dist2D(v.x, v.y, v.targetX, v.targetY);
+          if (d < 0.4 || Math.random() < dt * 0.5) {
+            const roadTiles = [];
+            for (let y = 2; y < GRID_H - 2; y++) {
+              for (let x = 2; x < GRID_W - 2; x++) {
+                const t = world.tiles[y][x];
+                if (t && t.ownerIsland === v.owner && t.height >= 0.27 && (t.road || Math.random() < 0.08)) {
+                  roadTiles.push(t);
+                }
+              }
+            }
+            if (roadTiles.length > 0) {
+              const pick = roadTiles[Math.floor(Math.random() * roadTiles.length)];
+              v.targetX = pick.x;
+              v.targetY = pick.y;
+            }
+          } else {
+            const step = Math.min(d, v.speed * dt);
+            v.x += ((v.targetX - v.x) / d) * step;
+            v.y += ((v.targetY - v.y) / d) * step;
+          }
+        }
+      }
+
+      function updateShips(dt) {
+        for (let i = world.ships.length - 1; i >= 0; i--) {
+          const s = world.ships[i];
+          if (s.hp <= 0) {
+            addExplosion(s.x, s.y, 10, [255, 140, 40]);
+            world.ships.splice(i, 1);
+            continue;
+          }
+
+          const gx = s.returning ? s.homeX : s.destX;
+          const gy = s.returning ? s.homeY : s.destY;
+          const d = dist2D(s.x, s.y, gx, gy);
+          const speed = 2.6 + s.age * 0.35;
+
+          if (d < 0.8) {
+            if (!s.returning) {
+              if (s.role === 'WAR' && world.relations < -0.22 && !world.civs[1 - s.owner].wipedOut) {
+                const beach = findRandomIslandTile(1 - s.owner);
+                if (beach) {
+                  for (let k = 0; k < 3; k++) {
+                    spawnUnit(s.owner, beach.x + (Math.random() - 0.5), beach.y + (Math.random() - 0.5), 'SOLDIER');
+                  }
+                }
+              } else if (s.role === 'TRADE' && world.relations > 0.25) {
+                addSparkle(s.x, s.y, [120, 240, 180]);
+              }
+              s.returning = true;
+            } else {
+              if (s.role === 'EVAC' && s.passengers > 0) {
+                const homeTile = findRandomIslandTile(s.owner);
+                if (homeTile) {
+                  for (let p = 0; p < s.passengers; p++) {
+                    spawnUnit(s.owner, homeTile.x + (Math.random() - 0.5), homeTile.y + (Math.random() - 0.5), 'SOLDIER');
+                  }
+                }
+              }
+              world.ships.splice(i, 1);
+              continue;
+            }
+          } else {
+            const step = Math.min(d, speed * dt);
+            s.x += ((gx - s.x) / d) * step;
+            s.y += ((gy - s.y) / d) * step;
+          }
+
+          if (s.role === 'WAR' && world.relations < -0.22 && Math.random() < dt * 1.1) {
+            const enemyShip = world.ships.find(other => other.owner !== s.owner && dist2D(s.x, s.y, other.x, other.y) < 7.5);
+            if (enemyShip) {
+              fireWeapon(s.owner, s.x, s.y, enemyShip.x, enemyShip.y, s.age);
+            }
+          }
+        }
+      }
+
+      function updateUnits(dt) {
+        for (let i = world.units.length - 1; i >= 0; i--) {
+          const u = world.units[i];
+          const civ = world.civs[u.owner];
+          const enemyCiv = world.civs[1 - u.owner];
+          const age = civ ? civ.age : 0;
+
+          if (u.attackCooldown > 0) {
+            u.attackCooldown = Math.max(0, u.attackCooldown - dt);
+          }
+
+          if (u.collapsed) {
+            u.collapseTimer += dt;
+            if (u.collapseTimer > 4.5) {
+              world.units.splice(i, 1);
+            }
+            continue;
+          }
+
+          // Check for nearby enemy units (including opposing civil-war factions on the same continent)
+          let targetEnemy = null;
+          let minEnemyDist = 9.0;
+          for (let j = 0; j < world.units.length; j++) {
+            const other = world.units[j];
+            if (other.collapsed || other === u) continue;
+            const isHostileOther =
+              (other.owner !== u.owner && world.relations < -0.22) ||
+              (other.owner === u.owner && civ.civilWarTimer > 0 && (other.faction || 0) !== (u.faction || 0));
+            if (isHostileOther) {
+              const d = dist2D(u.x, u.y, other.x, other.y);
+              if (d < minEnemyDist) {
+                minEnemyDist = d;
+                targetEnemy = other;
+              }
+            }
+          }
+
+          if (targetEnemy) {
+            const attackRange = age >= 4 ? 4.2 : age >= 2 ? 2.2 : 1.1;
+            if (minEnemyDist <= attackRange) {
+              if (u.attackCooldown <= 0) {
+                u.attackCooldown = age >= 4 ? 0.65 : 1.05;
+                if (age >= 2) {
+                  fireWeapon(u.owner, u.x, u.y, targetEnemy.x, targetEnemy.y, age);
+                } else {
+                  targetEnemy.hp -= 16;
+                  addBloodSparks(targetEnemy.x, targetEnemy.y);
+                  if (targetEnemy.hp <= 0) targetEnemy.collapsed = true;
+                }
+              }
+            } else {
+              moveUnitToward(u, targetEnemy.x, targetEnemy.y, dt * 2.3);
+            }
+            continue;
+          }
+
+          // During an intra-continent civil war, factions also damage their own buildings
+          if (civ.civilWarTimer > 0 && world.relations > -0.22) {
+            const ownBuildings = civ.buildings.filter(b => !b.ruined && !b.collapsing && b.kind !== 'CAPITAL');
+            if (ownBuildings.length > 0 && Math.random() < dt * 0.45) {
+              const b = ownBuildings[Math.floor(Math.random() * ownBuildings.length)];
+              b.hp -= 14;
+              addSparkle(b.tx, b.ty, [255, 140, 50]);
+              if (b.hp <= 0) destroyBuilding(civ, b);
+            }
+          }
+
+          // Check if unit is on the opposing island
+          const currentTile = world.tiles[Math.round(u.y)]?.[Math.round(u.x)];
+          if (currentTile && currentTile.ownerIsland === 1 - u.owner) {
+            if (enemyCiv.wipedOut) {
+              // Enemy civilization is wiped out: march to coast facing home & board extraction boat back
+              const coast = findCoastalTile(1 - u.owner) || currentTile;
+              const dCoast = dist2D(u.x, u.y, coast.x, coast.y);
+              if (dCoast <= 1.6) {
+                const existingBoat = world.ships.find(
+                  s => s.owner === u.owner && s.role === 'EVAC' && dist2D(s.x, s.y, coast.x, coast.y) < 3.5
+                );
+                if (existingBoat) {
+                  existingBoat.passengers++;
+                } else {
+                  spawnExtractionBoat(u.owner, coast.x, coast.y, civ.age);
+                }
+                world.units.splice(i, 1);
+              } else {
+                moveUnitToward(u, coast.x, coast.y, dt * 2.4);
+              }
+              continue;
+            }
+
+            const enemyBuildings = enemyCiv.buildings.filter(b => !b.ruined);
+            if (enemyBuildings.length > 0) {
+              const targetB = enemyBuildings[0];
+              const dB = dist2D(u.x, u.y, targetB.tx, targetB.ty);
+              if (dB <= 1.6) {
+                if (u.attackCooldown <= 0) {
+                  u.attackCooldown = 1.2;
+                  targetB.hp -= 18;
+                  addSparkle(targetB.tx, targetB.ty, [255, 130, 40]);
+                  if (targetB.hp <= 0) {
+                    destroyBuilding(enemyCiv, targetB);
+                  }
+                }
+              } else {
+                moveUnitToward(u, targetB.tx, targetB.ty, dt * 2.1);
+              }
+              continue;
+            }
+          }
+
+          // Otherwise wander peacefully around home island
+          const dHome = dist2D(u.x, u.y, u.targetX, u.targetY);
+          if (dHome < 0.35 || Math.random() < dt * 0.4) {
+            const homeTile = findRandomIslandTile(u.owner);
+            if (homeTile) {
+              u.targetX = homeTile.x;
+              u.targetY = homeTile.y;
+            }
+          } else {
+            moveUnitToward(u, u.targetX, u.targetY, dt * 1.35);
+          }
+        }
+      }
+
+      function moveUnitToward(u, tx, ty, step) {
+        const d = dist2D(u.x, u.y, tx, ty);
+        if (d < 0.05) return;
+        const nx = u.x + ((tx - u.x) / d) * step;
+        const ny = u.y + ((ty - u.y) / d) * step;
+        const tile = world.tiles[Math.round(ny)]?.[Math.round(nx)];
+        if (tile && tile.ownerIsland !== -1) {
+          u.x = nx;
+          u.y = ny;
+          u.walkPhase += step * 8;
+        }
+      }
+
+      function findRandomIslandTile(islandId) {
+        for (let tries = 0; tries < 25; tries++) {
+          const rx = Math.floor(Math.random() * GRID_W);
+          const ry = Math.floor(Math.random() * GRID_H);
+          const t = world.tiles[ry][rx];
+          if (t && t.ownerIsland === islandId && t.height >= 0.26) return t;
+        }
+        return world.civs[islandId]?.capitalTile;
+      }
+
+      function destroyBuilding(civ, b) {
+        b.ruined = true;
+        b.overgrowth = 0;
+        const t = world.tiles[b.ty]?.[b.tx];
+        if (t) {
+          t.occupied = false;
+          t.scorched = 0.7;
+        }
+        addExplosion(b.tx, b.ty, 12, [255, 120, 35]);
+
+        // Check if civilization has been completely wiped out!
+        const remaining = civ.buildings.filter(item => !item.ruined);
+        if (remaining.length === 0 && !civ.wipedOut) {
+          civ.wipedOut = true;
+          civ.rebirthTimer = 22.0; // Peaceful recovery window before arising from the ashes
+
+          // Reset relations to neutral so the victorious civilization leaves the island alone
+          world.relations = 0.0;
+          world.relationTarget = 0.05;
+          world.relationTimer = 18.0;
+
+          // Recall any active warships belonging to the victor
+          world.ships.forEach(s => {
+            if (s.owner !== civ.id && s.role === 'WAR') {
+              s.returning = true;
+            }
+          });
+
+          // Collapse remaining defenders on the defeated island
+          world.units.forEach(u => {
+            if (u.owner === civ.id) u.collapsed = true;
+          });
+        }
+      }
+
+      function fireWeapon(owner, sx, sy, tx, ty, age) {
+        let type = 'ARROW';
+        if (age >= 5) type = 'LASER';
+        else if (age >= 3) type = 'SHELL';
+
+        world.projectiles.push({
+          type,
+          owner,
+          x: sx,
+          y: sy,
+          z: 3,
+          startX: sx,
+          startY: sy,
+          targetX: tx,
+          targetY: ty,
+          progress: 0,
+          speed: type === 'LASER' ? 4.5 : 2.8
+        });
+      }
+
+      function updateProjectiles(dt) {
+        for (let i = world.projectiles.length - 1; i >= 0; i--) {
+          const p = world.projectiles[i];
+          p.progress += p.speed * dt;
+
+          if (p.progress >= 1.0) {
+            if (p.type === 'FINAL_NUKE') {
+              // Cataclysmic Thermonuclear Impact: massive mushroom cloud & total island devastation
+              world.flashAlpha = 1.0;
+              world.flashColor = [255, 252, 235];
+              world.radiation = 1.0;
+              world.pollution = 0.95;
+
+              const tx = Math.round(p.targetX);
+              const ty = Math.round(p.targetY);
+              const targetIsland = world.tiles[ty]?.[tx]?.ownerIsland ?? (1 - p.owner);
+              world.craters.push({ x: tx, y: ty, radius: 5.5 });
+
+              // Scorch the entire target island
+              for (let yy = 0; yy < GRID_H; yy++) {
+                for (let xx = 0; xx < GRID_W; xx++) {
+                  const t = world.tiles[yy][xx];
+                  if (t && (t.ownerIsland === targetIsland || Math.hypot(xx - tx, yy - ty) <= 14)) {
+                    t.scorched = 1.0;
+                  }
+                }
+              }
+
+              // Wipe out all trees, structures, vehicles, ships, and humans on that island
+              world.trees = world.trees.filter(tr => {
+                const tt = world.tiles[tr.ty]?.[tr.tx];
+                return tt && tt.ownerIsland !== targetIsland && Math.hypot(tr.x - tx, tr.y - ty) > 14;
+              });
+
+              world.civs.forEach(c => {
+                if (c.id === targetIsland) {
+                  c.wipedOut = true;
+                  c.buildings.forEach(b => {
+                    b.ruined = true;
+                    b.overgrowth = 0;
+                  });
+                }
+              });
+
+              world.units.forEach(u => {
+                if (u.owner === targetIsland || Math.hypot(u.x - tx, u.y - ty) <= 15) {
+                  u.collapsed = true;
+                }
+              });
+              world.ships = world.ships.filter(s => s.owner !== targetIsland);
+              world.vehicles = world.vehicles.filter(v => v.owner !== targetIsland);
+
+              // Towering Multi-Stage PSX Mushroom Cloud (stem, cap, fireball & concentric shockwaves)
+              spawnMushroomCloud(tx, ty);
+              addShockwave(tx, ty, [255, 240, 175], 11.0);
+              addShockwave(tx, ty, [255, 130, 45], 7.5);
+            } else if (p.type === 'CONVENTIONAL_ICBM') {
+              // Modern/Future Wartime Conventional ICBM: levels a localized cluster of ~3-6 buildings
+              world.flashAlpha = 0.35;
+              world.flashColor = [255, 215, 160];
+              const tx = Math.round(p.targetX);
+              const ty = Math.round(p.targetY);
+              const blastRadius = 1.85;
+              world.craters.push({ x: tx, y: ty, radius: 1.5 });
+
+              for (let yy = ty - 2; yy <= ty + 2; yy++) {
+                for (let xx = tx - 2; xx <= tx + 2; xx++) {
+                  const t = world.tiles[yy]?.[xx];
+                  if (t && Math.hypot(xx - tx, yy - ty) <= blastRadius) {
+                    t.scorched = Math.max(t.scorched, 0.85);
+                  }
+                }
+              }
+              world.trees = world.trees.filter(tr => Math.hypot(tr.x - tx, tr.y - ty) > blastRadius);
+
+              // Level up to 3-6 buildings in the immediate impact zone
+              let leveledCount = 0;
+              const maxLeveled = 3 + Math.floor(Math.random() * 4);
+              world.civs.forEach(c => {
+                c.buildings.forEach(b => {
+                  if (!b.ruined && leveledCount < maxLeveled && Math.hypot(b.tx - tx, b.ty - ty) <= 2.15) {
+                    leveledCount++;
+                    destroyBuilding(c, b);
+                  }
+                });
+              });
+
+              world.units.forEach(u => {
+                if (Math.hypot(u.x - tx, u.y - ty) <= 2.4) {
+                  u.collapsed = true;
+                }
+              });
+
+              addExplosion(tx, ty, 15, [255, 145, 45]);
+              addShockwave(tx, ty, [255, 195, 95], 2.8);
+            } else if (p.type === 'ICBM') {
+              // Climax ICBM Detonation
+              world.flashAlpha = 0.85;
+              world.flashColor = [255, 248, 220];
+              const tx = Math.round(p.targetX);
+              const ty = Math.round(p.targetY);
+              world.craters.push({ x: tx, y: ty, radius: 2.6 });
+
+              // Scorch terrain and destroy buildings in blast radius
+              for (let yy = ty - 3; yy <= ty + 3; yy++) {
+                for (let xx = tx - 3; xx <= tx + 3; xx++) {
+                  const t = world.tiles[yy]?.[xx];
+                  if (t && Math.hypot(xx - tx, yy - ty) <= 3.2) {
+                    t.scorched = 1.0;
+                  }
+                }
+              }
+              world.trees = world.trees.filter(tr => Math.hypot(tr.x - tx, tr.y - ty) > 3.5);
+              world.civs.forEach(c => {
+                c.buildings.forEach(b => {
+                  if (Math.hypot(b.tx - tx, b.ty - ty) <= 3.5) {
+                    b.ruined = true;
+                    b.overgrowth = 0;
+                  }
+                });
+              });
+              world.units.forEach(u => {
+                if (Math.hypot(u.x - tx, u.y - ty) <= 4.5) {
+                  u.collapsed = true;
+                }
+              });
+
+              addExplosion(tx, ty, 18, [255, 160, 45]);
+              addShockwave(tx, ty, [255, 220, 120], 4.5);
+            } else if (p.type === 'STARSHIP') {
+              // Starship enters the safe Warp-Hole portal
+              addSparkle(p.targetX, p.targetY, [140, 245, 255]);
+            } else {
+              // Standard projectile impact
+              const hitUnit = world.units.find(u => !u.collapsed && u.owner !== p.owner && dist2D(u.x, u.y, p.targetX, p.targetY) < 1.3);
+              if (hitUnit) {
+                hitUnit.hp -= p.type === 'LASER' ? 24 : 16;
+                if (hitUnit.hp <= 0) hitUnit.collapsed = true;
+              }
+              const hitShip = world.ships.find(s => s.owner !== p.owner && dist2D(s.x, s.y, p.targetX, p.targetY) < 1.5);
+              if (hitShip) {
+                hitShip.hp -= 24;
+              }
+              const enemyCiv = world.civs[1 - p.owner];
+              const hitB = enemyCiv?.buildings.find(b => !b.ruined && dist2D(b.tx, b.ty, p.targetX, p.targetY) < 1.3);
+              if (hitB) {
+                hitB.hp -= 22;
+                if (hitB.hp <= 0) destroyBuilding(enemyCiv, hitB);
+              }
+              addSparkle(p.targetX, p.targetY, p.type === 'LASER' ? [90, 255, 220] : [255, 180, 60]);
+            }
+            world.projectiles.splice(i, 1);
+          } else {
+            p.x = lerp(p.startX, p.targetX, p.progress);
+            p.y = lerp(p.startY, p.targetY, p.progress);
+            const arcHeight = p.type === 'FINAL_NUKE' ? 58 : (p.type === 'ICBM' || p.type === 'CONVENTIONAL_ICBM') ? 38 : p.type === 'STARSHIP' ? 32 : 4;
+            p.z = Math.sin(p.progress * Math.PI) * arcHeight + 1.5;
+
+            if ((p.type === 'ICBM' || p.type === 'CONVENTIONAL_ICBM' || p.type === 'FINAL_NUKE') && Math.random() < 0.85) {
+              world.particles.push({
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                vx: 0,
+                vy: 0,
+                vz: 0.4,
+                life: p.type === 'FINAL_NUKE' ? 2.4 : 1.3,
+                maxLife: p.type === 'FINAL_NUKE' ? 2.4 : 1.3,
+                size: p.type === 'FINAL_NUKE' ? 3 : 2,
+                color: p.type === 'FINAL_NUKE' ? [255, 195, 110] : [230, 225, 215]
+              });
+            }
+          }
+        }
+      }
+
+      /**
+       * Spawns a towering pixelated PSX mushroom-cloud explosion on strategic nuclear impact
+       */
+      function spawnMushroomCloud(cx, cy) {
+        // Base fireball & ground surge
+        for (let i = 0; i < 42; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 1.5 + Math.random() * 5.5;
+          world.particles.push({
+            x: cx + (Math.random() - 0.5) * 1.4,
+            y: cy + (Math.random() - 0.5) * 1.4,
+            z: 1 + Math.random() * 3,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            vz: 1.2 + Math.random() * 3.5,
+            life: 4.5 + Math.random() * 2.5,
+            maxLife: 7.0,
+            size: 3,
+            color: i % 2 === 0 ? [255, 145, 35] : [255, 225, 110]
+          });
+        }
+
+        // Rising central stem column
+        for (let s = 0; s < 36; s++) {
+          world.particles.push({
+            x: cx + (Math.random() - 0.5) * 1.2,
+            y: cy + (Math.random() - 0.5) * 1.2,
+            z: 2 + (s / 36) * 18,
+            vx: (Math.random() - 0.5) * 0.4,
+            vy: (Math.random() - 0.5) * 0.4,
+            vz: 4.5 + Math.random() * 3.0,
+            life: 6.5 + Math.random() * 2.5,
+            maxLife: 9.0,
+            size: 3,
+            color: s % 3 === 0 ? [255, 175, 70] : [135, 128, 122]
+          });
+        }
+
+        // Expanding billowing mushroom cap
+        for (let c = 0; c < 65; c++) {
+          const ang = Math.random() * Math.PI * 2;
+          const r = Math.random() * 3.2;
+          world.particles.push({
+            x: cx + Math.cos(ang) * r,
+            y: cy + Math.sin(ang) * r,
+            z: 22 + Math.random() * 7,
+            vx: Math.cos(ang) * (1.2 + Math.random() * 2.2),
+            vy: Math.sin(ang) * (1.2 + Math.random() * 2.2),
+            vz: 2.8 + Math.random() * 2.2,
+            life: 7.5 + Math.random() * 3.0,
+            maxLife: 10.5,
+            size: 4,
+            color: c % 3 === 0 ? [255, 120, 35] : c % 3 === 1 ? [245, 210, 140] : [115, 110, 106]
+          });
+        }
+      }
+
+      function addExplosion(x, y, count, color) {
+        for (let i = 0; i < count; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 1.0 + Math.random() * 3.5;
+          world.particles.push({
+            x,
+            y,
+            z: 2,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            vz: 4 + Math.random() * 6,
+            life: 0.7 + Math.random() * 0.5,
+            maxLife: 1.2,
+            size: 2,
+            color
+          });
+        }
+      }
+
+      function addSparkle(x, y, color) {
+        for (let i = 0; i < 6; i++) {
+          world.particles.push({
+            x: x + (Math.random() - 0.5),
+            y: y + (Math.random() - 0.5),
+            z: 3,
+            vx: (Math.random() - 0.5) * 1.2,
+            vy: (Math.random() - 0.5) * 1.2,
+            vz: 3 + Math.random() * 3,
+            life: 0.8,
+            maxLife: 0.8,
+            size: 1,
+            color
+          });
+        }
+      }
+
+      function addBloodSparks(x, y) {
+        for (let i = 0; i < 5; i++) {
+          world.particles.push({
+            x,
+            y,
+            z: 2,
+            vx: (Math.random() - 0.5) * 2.2,
+            vy: (Math.random() - 0.5) * 2.2,
+            vz: 2 + Math.random() * 3,
+            life: 0.55,
+            maxLife: 0.55,
+            size: 1,
+            color: [195, 28, 32]
+          });
+        }
+      }
+
+      function addShockwave(x, y, color, maxRadius) {
+        world.particles.push({
+          isRing: true,
+          x,
+          y,
+          z: 1,
+          radius: 0.4,
+          maxRadius,
+          life: 1.1,
+          maxLife: 1.1,
+          color
+        });
+      }
+
+      function updateParticles(dt) {
+        if (world.flashAlpha > 0) {
+          world.flashAlpha = Math.max(0, world.flashAlpha - dt * 1.4);
+        }
+
+        // Factory smoke plumes in Industrial+ eras
+        if (world.ageIndex >= 3 && world.ageIndex <= 5) {
+          world.civs.forEach(civ => {
+            if (civ.wipedOut) return;
+            civ.buildings.forEach(b => {
+              if (!b.ruined && b.kind === 'INDUSTRY') {
+                b.smokeTimer -= dt;
+                if (b.smokeTimer <= 0) {
+                  b.smokeTimer = 0.7 + Math.random() * 0.6;
+                  world.particles.push({
+                    x: b.tx,
+                    y: b.ty,
+                    z: 11,
+                    vx: 0.35,
+                    vy: -0.2,
+                    vz: 3.2,
+                    life: 2.2,
+                    maxLife: 2.2,
+                    size: 2,
+                    color: [110, 108, 102]
+                  });
+                }
+              }
+            });
+          });
+        }
+
+        for (let i = world.particles.length - 1; i >= 0; i--) {
+          const pt = world.particles[i];
+          pt.life -= dt;
+          if (pt.life <= 0) {
+            world.particles.splice(i, 1);
+            continue;
+          }
+          if (pt.isRing) {
+            pt.radius = lerp(pt.maxRadius, 0.4, pt.life / pt.maxLife);
+          } else {
+            pt.x += pt.vx * dt;
+            pt.y += pt.vy * dt;
+            pt.z = Math.max(0, pt.z + pt.vz * dt);
+          }
+        }
+      }
+
+      // ============================================================================
+      // 11. ISOMETRIC 2.5D PSX RENDERING ENGINE
+      // ============================================================================
+      function rgbStr(r, g, b, a = 1) {
+        return a < 1
+          ? `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${a.toFixed(2)})`
+          : `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+      }
+
+      function renderScene(nowSec) {
+        // 1. Sky / Deep Cosmic PS1 Backdrop (shifts smoothly with Pollution & Radiation)
+        const baseSkyR = lerp(11, 88, world.pollution);
+        const baseSkyG = lerp(16, 78, world.pollution);
+        const baseSkyB = lerp(28, 32, world.pollution);
+        const skyR = lerp(baseSkyR, 36, world.radiation);
+        const skyG = lerp(baseSkyG, 38, world.radiation);
+        const skyB = lerp(baseSkyB, 36, world.radiation);
+
+        offCtx.fillStyle = rgbStr(skyR, skyG, skyB);
+        offCtx.fillRect(0, 0, viewW, viewH);
+
+        // 2. Render Isometric Terrain Diamond Back-to-Front
+        const waterThreshold = 0.24 + world.seaLevelOffset;
+        const waveTime = nowSec * 2.2;
+
+        for (let y = 0; y < GRID_H; y++) {
+          for (let x = 0; x < GRID_W; x++) {
+            const tile = world.tiles[y][x];
+            const isWater = tile.height < waterThreshold;
+
+            let elevZ = 0;
+            let topCol = [30, 80, 140];
+            let leftCol = [20, 55, 100];
+            let rightCol = [16, 45, 85];
+
+            if (isWater) {
+              // Animated PSX Ocean Wave Dithering
+              const wave = Math.sin(x * 0.55 + y * 0.35 + waveTime) * 0.5 + 0.5;
+              const foam = tile.height > waterThreshold - 0.035 && wave > 0.62;
+              if (foam) {
+                topCol = [148, 198, 224];
+              } else if (wave > 0.55 && tile.ditherBit) {
+                topCol = [34, 96, 158];
+              } else {
+                topCol = [24, 74, 132];
+              }
+              // Polluted / irradiated ocean tint
+              if (world.pollution > 0) {
+                topCol[0] = lerp(topCol[0], 96, world.pollution * 0.7);
+                topCol[1] = lerp(topCol[1], 104, world.pollution * 0.7);
+                topCol[2] = lerp(topCol[2], 62, world.pollution * 0.7);
+              }
+              if (world.radiation > 0) {
+                topCol[0] = lerp(topCol[0], 54, world.radiation * 0.8);
+                topCol[1] = lerp(topCol[1], 68, world.radiation * 0.8);
+                topCol[2] = lerp(topCol[2], 62, world.radiation * 0.8);
+              }
+              elevZ = 0;
+            } else {
+              // Land Elevation & Biome Palette
+              elevZ = Math.round((tile.height - waterThreshold) * 22) + 2;
+              if (tile.road) {
+                topCol = [118, 114, 108];
+              } else if (tile.height < waterThreshold + 0.045) {
+                // Sandy beach
+                topCol = [194, 174, 118];
+              } else if (tile.height > 0.64) {
+                // Rocky highland
+                topCol = tile.ditherBit ? [126, 122, 118] : [112, 108, 104];
+              } else {
+                // Lush meadow grass with subtle PS1 checker dithering
+                topCol = tile.ditherBit ? [64, 146, 62] : [56, 134, 56];
+              }
+
+              // Apply scorched earth / nuclear ash / climate drought tint
+              if (tile.scorched > 0) {
+                topCol[0] = lerp(topCol[0], 58, tile.scorched);
+                topCol[1] = lerp(topCol[1], 54, tile.scorched);
+                topCol[2] = lerp(topCol[2], 50, tile.scorched);
+              }
+              if (world.pollution > 0) {
+                topCol[0] = lerp(topCol[0], 144, world.pollution * 0.55);
+                topCol[1] = lerp(topCol[1], 132, world.pollution * 0.55);
+                topCol[2] = lerp(topCol[2], 64, world.pollution * 0.55);
+              }
+              if (world.radiation > 0) {
+                topCol[0] = lerp(topCol[0], 86, world.radiation * 0.65);
+                topCol[1] = lerp(topCol[1], 84, world.radiation * 0.65);
+                topCol[2] = lerp(topCol[2], 80, world.radiation * 0.65);
+              }
+
+              leftCol = [topCol[0] * 0.72, topCol[1] * 0.72, topCol[2] * 0.72];
+              rightCol = [topCol[0] * 0.54, topCol[1] * 0.54, topCol[2] * 0.54];
+            }
+
+            const p = isoToScreen(x, y, elevZ);
+            const hw = TILE_W * 0.5;
+            const hh = TILE_H * 0.5;
+
+            // Draw extruded 2.5D cliff sides for land tiles
+            if (!isWater && elevZ > 0) {
+              const base = isoToScreen(x, y, 0);
+              // Left cliff face
+              offCtx.fillStyle = rgbStr(leftCol[0], leftCol[1], leftCol[2]);
+              offCtx.beginPath();
+              offCtx.moveTo(p.x - hw, p.y);
+              offCtx.lineTo(p.x, p.y + hh);
+              offCtx.lineTo(base.x, base.y + hh);
+              offCtx.lineTo(base.x - hw, base.y);
+              offCtx.closePath();
+              offCtx.fill();
+
+              // Right cliff face
+              offCtx.fillStyle = rgbStr(rightCol[0], rightCol[1], rightCol[2]);
+              offCtx.beginPath();
+              offCtx.moveTo(p.x, p.y + hh);
+              offCtx.lineTo(p.x + hw, p.y);
+              offCtx.lineTo(base.x + hw, base.y);
+              offCtx.lineTo(base.x, base.y + hh);
+              offCtx.closePath();
+              offCtx.fill();
+            }
+
+            // Top isometric diamond face
+            offCtx.fillStyle = rgbStr(topCol[0], topCol[1], topCol[2]);
+            offCtx.beginPath();
+            offCtx.moveTo(p.x, p.y - hh);
+            offCtx.lineTo(p.x + hw, p.y);
+            offCtx.lineTo(p.x, p.y + hh);
+            offCtx.lineTo(p.x - hw, p.y);
+            offCtx.closePath();
+            offCtx.fill();
+          }
+        }
+
+        // 3. Render Nuclear Craters
+        world.craters.forEach(c => {
+          const tile = world.tiles[Math.round(c.y)]?.[Math.round(c.x)];
+          const ez = tile ? Math.max(0, Math.round((tile.height - waterThreshold) * 22) + 2) : 2;
+          const pos = isoToScreen(c.x, c.y, ez);
+          offCtx.fillStyle = '#24201e';
+          offCtx.beginPath();
+          offCtx.ellipse(pos.x, pos.y, c.radius * 3.5, c.radius * 1.8, 0, 0, Math.PI * 2);
+          offCtx.fill();
+        });
+
+        // 4. Depth-Sort all 2.5D Entities (Trees, Buildings, Vehicles, Ships, Humans)
+        const renderList = [];
+
+        world.trees.forEach(tr => {
+          renderList.push({ sortKey: tr.x + tr.y, kind: 'TREE', data: tr });
+        });
+
+        world.civs.forEach(civ => {
+          civ.buildings.forEach(b => {
+            renderList.push({ sortKey: b.tx + b.ty + 0.1, kind: 'BUILDING', data: b });
+          });
+        });
+
+        world.ships.forEach(s => {
+          renderList.push({ sortKey: s.x + s.y + 0.2, kind: 'SHIP', data: s });
+        });
+
+        world.vehicles.forEach(v => {
+          renderList.push({ sortKey: v.x + v.y + 0.25, kind: 'VEHICLE', data: v });
+        });
+
+        world.wildlife.forEach(m => {
+          renderList.push({ sortKey: m.x + m.y + 0.22, kind: 'WILDLIFE', data: m });
+        });
+
+        world.aircraft.forEach(a => {
+          renderList.push({ sortKey: a.x + a.y + 20, kind: 'AIRCRAFT', data: a });
+        });
+
+        world.units.forEach(u => {
+          renderList.push({ sortKey: u.x + u.y + 0.3, kind: 'UNIT', data: u });
+        });
+
+        renderList.sort((a, b) => a.sortKey - b.sortKey);
+
+        for (let i = 0; i < renderList.length; i++) {
+          const item = renderList[i];
+          if (item.kind === 'TREE') drawTree(item.data, waterThreshold);
+          else if (item.kind === 'BUILDING') drawBuilding(item.data, waterThreshold, nowSec);
+          else if (item.kind === 'SHIP') drawShip(item.data);
+          else if (item.kind === 'WILDLIFE') drawWildlife(item.data);
+          else if (item.kind === 'AIRCRAFT') drawAircraft(item.data);
+          else if (item.kind === 'VEHICLE') drawVehicle(item.data, waterThreshold);
+          else if (item.kind === 'UNIT') drawUnit(item.data, waterThreshold);
+        }
+
+        // Draw bridges connecting the continents during the Modern Age when the rare 1/100 Space Exodus ending is selected
+        if (world.endingType === ENDING_EXODUS && world.ageIndex >= 4 && world.ageIndex <= 6) {
+          drawExodusBridges();
+        }
+
+        // 5. Render Gravitational Warp-Hole Portal (Rare 1/100 Space Exodus Ending)
+        if (world.warpHoleScale > 0.02) {
+          drawWarpHole(nowSec);
+        }
+
+        // 6. Render Projectiles & Particles
+        world.projectiles.forEach(p => {
+          const pos = isoToScreen(p.x, p.y, p.z);
+          if (p.type === 'FINAL_NUKE') {
+            offCtx.fillStyle = '#ff3b2f';
+            offCtx.fillRect(pos.x - 2, pos.y - 4, 4, 6);
+            offCtx.fillStyle = '#ffffff';
+            offCtx.fillRect(pos.x - 1, pos.y - 5, 2, 3);
+            offCtx.fillStyle = '#ffbb33';
+            offCtx.fillRect(pos.x - 2, pos.y + 2, 4, 3);
+          } else if (p.type === 'ICBM' || p.type === 'CONVENTIONAL_ICBM') {
+            offCtx.fillStyle = '#ffffff';
+            offCtx.fillRect(pos.x - 1, pos.y - 2, 3, 4);
+            offCtx.fillStyle = '#ff6a22';
+            offCtx.fillRect(pos.x - 1, pos.y + 2, 3, 2);
+          } else if (p.type === 'LASER') {
+            offCtx.fillStyle = p.owner === 0 ? '#ff5470' : '#44f5ff';
+            offCtx.fillRect(pos.x - 1, pos.y - 1, 3, 2);
+          } else if (p.type === 'STARSHIP') {
+            offCtx.fillStyle = '#e8f8ff';
+            offCtx.fillRect(pos.x - 2, pos.y - 2, 4, 3);
+            offCtx.fillStyle = '#52e5ff';
+            offCtx.fillRect(pos.x - 1, pos.y + 1, 2, 2);
+          } else {
+            offCtx.fillStyle = '#ffe082';
+            offCtx.fillRect(pos.x, pos.y, 2, 2);
+          }
+        });
+
+        world.particles.forEach(pt => {
+          const pos = isoToScreen(pt.x, pt.y, pt.z);
+          const alpha = clamp(pt.life / pt.maxLife, 0, 1);
+          offCtx.fillStyle = rgbStr(pt.color[0], pt.color[1], pt.color[2], alpha);
+          if (pt.isRing) {
+            offCtx.strokeStyle = rgbStr(pt.color[0], pt.color[1], pt.color[2], alpha);
+            offCtx.lineWidth = 1;
+            offCtx.beginPath();
+            offCtx.ellipse(pos.x, pos.y, pt.radius * 4.5, pt.radius * 2.2, 0, 0, Math.PI * 2);
+            offCtx.stroke();
+          } else {
+            offCtx.fillRect(pos.x, pos.y, pt.size, pt.size);
+          }
+        });
+
+        // 7. Atmospheric Smog & Nuclear Flash Overlays
+        if (world.pollution > 0.05) {
+          offCtx.fillStyle = rgbStr(192, 168, 48, world.pollution * 0.34);
+          offCtx.fillRect(0, 0, viewW, viewH);
+        }
+        if (world.flashAlpha > 0.01) {
+          offCtx.fillStyle = rgbStr(
+            world.flashColor[0],
+            world.flashColor[1],
+            world.flashColor[2],
+            world.flashAlpha
+          );
+          offCtx.fillRect(0, 0, viewW, viewH);
+        }
+
+        // 8. Authentic PSX Post-Processing Pass (15-bit RGB555 Quantization, 4x4 Bayer Dither & Scanlines)
+        applyPSXPostProcess();
+      }
+
+      function getTileZ(gx, gy, waterThreshold) {
+        const tile = world.tiles[Math.round(gy)]?.[Math.round(gx)];
+        if (!tile || tile.height < waterThreshold) return 0;
+        return Math.round((tile.height - waterThreshold) * 22) + 2;
+      }
+
+      function drawTree(tr, waterThreshold) {
+        const z = getTileZ(tr.tx, tr.ty, waterThreshold);
+        const pos = isoToScreen(tr.x, tr.y, z);
+        const h = Math.round(5 * tr.size);
+
+        // Trunk
+        offCtx.fillStyle = '#4e3524';
+        offCtx.fillRect(pos.x, pos.y - 2, 1, 3);
+
+        // Canopy (shifts yellow/brown if polluted)
+        const r = lerp(tr.pine ? 34 : 48, 138, world.pollution * 0.8);
+        const g = lerp(tr.pine ? 98 : 132, 112, world.pollution * 0.8);
+        const b = lerp(tr.pine ? 44 : 46, 42, world.pollution * 0.8);
+
+        offCtx.fillStyle = rgbStr(r, g, b);
+        if (tr.pine) {
+          offCtx.beginPath();
+          offCtx.moveTo(pos.x, pos.y - h - 2);
+          offCtx.lineTo(pos.x + 3, pos.y - 2);
+          offCtx.lineTo(pos.x - 2, pos.y - 2);
+          offCtx.closePath();
+          offCtx.fill();
+        } else {
+          offCtx.fillRect(pos.x - 2, pos.y - h - 1, 5, 4);
+          offCtx.fillStyle = rgbStr(r * 1.18, g * 1.18, b * 1.1);
+          offCtx.fillRect(pos.x - 1, pos.y - h - 2, 3, 2);
+        }
+      }
+
+      function drawBuilding(b, waterThreshold, nowSec) {
+        const z = getTileZ(b.tx, b.ty, waterThreshold);
+        const pos = isoToScreen(b.tx, b.ty, z);
+        const civ = world.civs[b.owner];
+        const pCol = civ.primaryColor;
+        const sCol = civ.secondaryColor;
+
+        if (b.ruined) {
+          // Crumbling ruins & ecological overgrowth
+          offCtx.fillStyle = '#585450';
+          offCtx.fillRect(pos.x - 3, pos.y - 3, 6, 3);
+          offCtx.fillStyle = '#3c3936';
+          offCtx.fillRect(pos.x - 1, pos.y - 5, 3, 2);
+          if (b.overgrowth > 0.25) {
+            offCtx.fillStyle = '#449e48';
+            offCtx.fillRect(pos.x - 3, pos.y - 4, 4, 2);
+            if (b.overgrowth > 0.65) {
+              offCtx.fillRect(pos.x, pos.y - 6, 3, 3);
+            }
+          }
+          return;
+        }
+
+        const age = b.age;
+        const hScale = b.heightScale || 1.0;
+        const v = b.variant !== undefined ? b.variant : 0.5;
+
+        if (age === 0) {
+          // Stone Age: Animal-hide tent / cave hut + flickering campfire at capital
+          offCtx.fillStyle = '#8c6239';
+          offCtx.beginPath();
+          offCtx.moveTo(pos.x, pos.y - 6);
+          offCtx.lineTo(pos.x + 4, pos.y);
+          offCtx.lineTo(pos.x - 4, pos.y);
+          offCtx.closePath();
+          offCtx.fill();
+          offCtx.fillStyle = rgbStr(pCol[0], pCol[1], pCol[2]);
+          offCtx.fillRect(pos.x - 1, pos.y - 3, 2, 3);
+
+          if (b.kind === 'CAPITAL') {
+            const flicker = Math.sin(nowSec * 14) > 0 ? '#ff9e22' : '#ff4d1a';
+            offCtx.fillStyle = flicker;
+            offCtx.fillRect(pos.x + 3, pos.y - 1, 2, 2);
+          }
+        } else if (age === 1) {
+          // Bronze / Classical Age: Sandstone & marble structures
+          const h = Math.max(5, Math.round((b.kind === 'CAPITAL' ? 11 : 7) * hScale));
+          offCtx.fillStyle = '#d6c6a5';
+          offCtx.fillRect(pos.x - 3, pos.y - h, 6, h);
+          offCtx.fillStyle = rgbStr(pCol[0], pCol[1], pCol[2]);
+          offCtx.fillRect(pos.x - 4, pos.y - h - 1, 8, 2);
+        } else if (age === 2) {
+          // Medieval Age: Stone cottages, timber workshops, keeps & castles
+          const h = Math.max(6, Math.round((b.kind === 'CAPITAL' ? 14 : b.kind === 'TOWER' ? 12 : 8) * hScale));
+          offCtx.fillStyle = v > 0.5 ? '#8f8b84' : '#a6967a';
+          offCtx.fillRect(pos.x - 3, pos.y - h, 6, h);
+          offCtx.fillStyle = rgbStr(pCol[0], pCol[1], pCol[2]);
+          offCtx.beginPath();
+          offCtx.moveTo(pos.x, pos.y - h - 3);
+          offCtx.lineTo(pos.x + 4, pos.y - h);
+          offCtx.lineTo(pos.x - 4, pos.y - h);
+          offCtx.closePath();
+          offCtx.fill();
+        } else if (age === 3) {
+          // Industrial Age: Brick townhouses & smokestack factories
+          const h = Math.max(7, Math.round((b.kind === 'INDUSTRY' ? 13 : b.kind === 'CAPITAL' ? 15 : 9) * hScale));
+          offCtx.fillStyle = b.kind === 'INDUSTRY' ? '#7a4538' : '#965a46';
+          offCtx.fillRect(pos.x - 3, pos.y - h, 6, h);
+          if (b.kind === 'INDUSTRY') {
+            offCtx.fillStyle = '#4a4644';
+            offCtx.fillRect(pos.x + 1, pos.y - h - 4, 2, 4);
+          }
+        } else if (age === 4) {
+          // Modern Age: Concrete mid-rises, apartments & steel towers
+          const h = Math.max(8, Math.round((b.kind === 'CAPITAL' ? 19 : b.kind === 'TOWER' ? 16 : 11) * hScale));
+          offCtx.fillStyle = b.kind === 'INDUSTRY' ? '#6c685e' : '#8a94a0';
+          offCtx.fillRect(pos.x - 3, pos.y - h, 6, h);
+          offCtx.fillStyle = '#b8d4e8';
+          for (let wy = pos.y - h + 2; wy < pos.y - 2; wy += 3) {
+            offCtx.fillRect(pos.x - 2, wy, 1, 1);
+            offCtx.fillRect(pos.x + 1, wy, 1, 1);
+          }
+        } else {
+          // Future Age: Glass & neon spires
+          const h = Math.max(10, Math.round((b.kind === 'CAPITAL' ? 22 : b.kind === 'TOWER' ? 18 : 13) * hScale));
+          offCtx.fillStyle = '#4e637a';
+          offCtx.fillRect(pos.x - 3, pos.y - h, 6, h);
+          offCtx.fillStyle = rgbStr(sCol[0], sCol[1], sCol[2]);
+          offCtx.fillRect(pos.x - 1, pos.y - h - 2, 2, h);
+        }
+
+        // Gradual crumbling animation during non-nuclear endings
+        if (b.collapsing) {
+          const cp = b.collapseProgress || 0;
+          offCtx.fillStyle = '#585450';
+          offCtx.fillRect(pos.x - 4, pos.y - Math.round(6 * (1 - cp)), 8, Math.round(6 * (1 - cp)) + 1);
+        }
+      }
+
+      function drawExodusBridges() {
+        const bridgeYs = [16, 23, 30];
+        bridgeYs.forEach(by => {
+          for (let bx = 18; bx <= 27; bx++) {
+            const p = isoToScreen(bx, by, 2);
+            offCtx.fillStyle = '#8b98a8';
+            offCtx.fillRect(p.x - 3, p.y - 2, 6, 3);
+            offCtx.fillStyle = '#5ce6ff';
+            offCtx.fillRect(p.x - 2, p.y - 2, 4, 1);
+          }
+        });
+      }
+
+      function drawWildlife(m) {
+        const arc = Math.sin(m.phase * Math.PI);
+        if (arc <= 0.05) return;
+        const pos = isoToScreen(m.x, m.y, arc * 4.5);
+        if (m.kind === 'WHALE') {
+          offCtx.fillStyle = '#384c63';
+          offCtx.fillRect(pos.x - 3, pos.y - 2, 6, 3);
+          offCtx.fillStyle = '#8aa2ba';
+          offCtx.fillRect(pos.x - 2, pos.y, 4, 1);
+        } else {
+          offCtx.fillStyle = '#5c7a99';
+          offCtx.fillRect(pos.x - 2, pos.y - 1, 4, 2);
+        }
+      }
+
+      function drawAircraft(a) {
+        const pos = isoToScreen(a.x, a.y, a.z);
+        const civ = world.civs[a.owner];
+        offCtx.fillStyle = a.role === 'BOMBER' ? '#3a3f47' : rgbStr(civ.secondaryColor[0], civ.secondaryColor[1], civ.secondaryColor[2]);
+        offCtx.fillRect(pos.x - 2, pos.y - 1, 5, 2);
+        offCtx.fillStyle = '#e6eef8';
+        offCtx.fillRect(pos.x - 1, pos.y - 2, 2, 1);
+      }
+
+      function drawWeatherOverlay(nowSec) {
+        const w = world.weather;
+        if (w.type === 'CLEAR') return;
+
+        if (w.type === 'RAIN' || w.type === 'STORM') {
+          offCtx.fillStyle = w.type === 'STORM' ? 'rgba(90, 120, 165, 0.22)' : 'rgba(130, 175, 220, 0.14)';
+          for (let i = 0; i < 42; i++) {
+            const rx = Math.round(((i * 37 + nowSec * 120) % viewW));
+            const ry = Math.round(((i * 23 + nowSec * 240) % viewH));
+            offCtx.fillRect(rx, ry, 1, 4);
+          }
+          if (w.lightningFlash > 0.02) {
+            offCtx.fillStyle = rgbStr(230, 242, 255, w.lightningFlash);
+            offCtx.fillRect(0, 0, viewW, viewH);
+          }
+        } else if (w.type === 'SNOW') {
+          offCtx.fillStyle = 'rgba(235, 245, 255, 0.55)';
+          for (let i = 0; i < 36; i++) {
+            const sx = Math.round(((i * 43 + Math.sin(nowSec * 2 + i) * 14) % viewW + viewW) % viewW);
+            const sy = Math.round(((i * 29 + nowSec * 48) % viewH));
+            offCtx.fillRect(sx, sy, 2, 2);
+          }
+        } else if (w.type === 'TORNADO') {
+          const base = isoToScreen(w.x, w.y, 2);
+          for (let h = 0; h < 16; h += 2) {
+            const rad = 2 + h * 0.45;
+            const sway = Math.sin(nowSec * 12 + h * 0.6) * 2;
+            offCtx.fillStyle = h % 4 === 0 ? '#7c7874' : '#9c9690';
+            offCtx.fillRect(Math.round(base.x + sway - rad * 0.5), base.y - h, Math.max(2, Math.round(rad)), 2);
+          }
+        } else if (w.type === 'TSUNAMI') {
+          for (let y = 10; y < GRID_H - 10; y++) {
+            const p = isoToScreen(w.x, y, 4);
+            offCtx.fillStyle = '#7cd8ff';
+            offCtx.fillRect(p.x - 2, p.y - 4, 4, 5);
+            offCtx.fillStyle = '#ffffff';
+            offCtx.fillRect(p.x - 1, p.y - 5, 2, 2);
+          }
+        }
+      }
+
+      function drawShip(s) {
+        const pos = isoToScreen(s.x, s.y, 1);
+        const civ = world.civs[s.owner];
+        const col = s.role === 'TRADE' ? civ.secondaryColor : civ.primaryColor;
+
+        if (s.age === 0) {
+          // Stone Age Raft
+          offCtx.fillStyle = '#8c5e32';
+          offCtx.fillRect(pos.x - 3, pos.y - 1, 6, 2);
+        } else if (s.age <= 2) {
+          // Classical Galley / Medieval Sailing Ship
+          offCtx.fillStyle = '#6e4726';
+          offCtx.fillRect(pos.x - 4, pos.y - 1, 8, 2);
+          offCtx.fillStyle = rgbStr(col[0], col[1], col[2]);
+          offCtx.fillRect(pos.x - 1, pos.y - 5, 3, 4);
+        } else {
+          // Industrial / Modern / Future Steel Vessel
+          offCtx.fillStyle = '#545e6a';
+          offCtx.fillRect(pos.x - 5, pos.y - 2, 10, 3);
+          offCtx.fillStyle = rgbStr(col[0], col[1], col[2]);
+          offCtx.fillRect(pos.x - 2, pos.y - 4, 4, 2);
+        }
+      }
+
+      function drawVehicle(v, waterThreshold) {
+        const z = getTileZ(v.x, v.y, waterThreshold);
+        const pos = isoToScreen(v.x, v.y, z);
+        const civ = world.civs[v.owner];
+        offCtx.fillStyle = v.age >= 3 ? rgbStr(civ.secondaryColor[0], civ.secondaryColor[1], civ.secondaryColor[2]) : '#966b3e';
+        offCtx.fillRect(pos.x - 2, pos.y - 2, 4, 2);
+      }
+
+      function drawUnit(u, waterThreshold) {
+        const z = getTileZ(u.x, u.y, waterThreshold);
+        const pos = isoToScreen(u.x, u.y, z);
+        const civ = world.civs[u.owner];
+        const col = civ.primaryColor;
+
+        if (u.collapsed) {
+          offCtx.fillStyle = rgbStr(col[0] * 0.7, col[1] * 0.7, col[2] * 0.7);
+          offCtx.fillRect(pos.x - 1, pos.y - 1, 3, 1);
+          return;
+        }
+
+        const bob = Math.abs(Math.sin(u.walkPhase)) > 0.5 ? 1 : 0;
+        // Tunic / armor body
+        offCtx.fillStyle = rgbStr(col[0], col[1], col[2]);
+        offCtx.fillRect(pos.x, pos.y - 3 - bob, 2, 3);
+        // Head
+        offCtx.fillStyle = '#f2c6a0';
+        offCtx.fillRect(pos.x, pos.y - 4 - bob, 2, 1);
+      }
+
+      function drawWarpHole(nowSec) {
+        const center = isoToScreen(22.5, 22.5, 34);
+        const maxR = Math.round(28 * world.warpHoleScale);
+
+        // Gravitational accretion rings
+        for (let r = maxR; r > 3; r -= 4) {
+          const pulse = Math.sin(nowSec * 5 + r * 0.4) * 0.5 + 0.5;
+          offCtx.strokeStyle = pulse > 0.5 ? '#5ce6ff' : '#b388ff';
+          offCtx.lineWidth = 1;
+          offCtx.beginPath();
+          offCtx.ellipse(
+            center.x,
+            center.y,
+            r,
+            Math.max(2, Math.round(r * 0.55)),
+            Math.sin(world.warpHoleAngle) * 0.25,
+            0,
+            Math.PI * 2
+          );
+          offCtx.stroke();
+        }
+
+        // Safe Event-Horizon Core
+        offCtx.fillStyle = '#070412';
+        offCtx.beginPath();
+        offCtx.ellipse(center.x, center.y, Math.max(2, maxR * 0.36), Math.max(1, maxR * 0.2), 0, 0, Math.PI * 2);
+        offCtx.fill();
+
+        offCtx.strokeStyle = '#ffffff';
+        offCtx.stroke();
+      }
+
+      /**
+       * PS1 Hardware Emulation Filter:
+       * Applies 4x4 ordered Bayer dithering, 15-bit RGB555 color depth truncation,
+       * and subtle horizontal CRT scanlines onto the main visible canvas.
+       */
+      function applyPSXPostProcess() {
+        const imgData = offCtx.getImageData(0, 0, viewW, viewH);
+        const data = imgData.data;
+
+        for (let y = 0; y < viewH; y++) {
+          const bayerRow = BAYER_4X4[y & 3];
+          const scanlineMul = (y & 1) === 1 ? 0.91 : 1.0;
+
+          for (let x = 0; x < viewW; x++) {
+            const idx = (y * viewW + x) * 4;
+            const dither = bayerRow[x & 3];
+
+            // Quantize 8-bit RGB888 -> PS1 5-bit RGB555 (32 levels per channel) + Bayer dither
+            let r = ((data[idx] + dither) >> 3) << 3;
+            let g = ((data[idx + 1] + dither) >> 3) << 3;
+            let b = ((data[idx + 2] + dither) >> 3) << 3;
+
+            data[idx]     = clamp(r * scanlineMul, 0, 255);
+            data[idx + 1] = clamp(g * scanlineMul, 0, 255);
+            data[idx + 2] = clamp(b * scanlineMul, 0, 255);
+          }
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+      }
+
+      // ============================================================================
+      // 12. AUTONOMOUS MAIN LOOP (WINDOW.ONLOAD STARTUP)
+      // ============================================================================
+      function mainLoop(timestamp) {
+        if (!world.lastFrameTime) world.lastFrameTime = timestamp;
+        const rawDt = (timestamp - world.lastFrameTime) / 1000;
+        world.lastFrameTime = timestamp;
+
+        // Clamp delta time so tab-switching never breaks simulation stability
+        const dt = clamp(rawDt, 0.001, 0.25);
+
+        updateSimulation(dt);
+        renderScene(timestamp / 1000);
+
+        requestAnimationFrame(mainLoop);
+      }
+
+      window.onload = function () {
+        initCycle(true);
+        requestAnimationFrame(mainLoop);
+      };
+    })();
+  </script>
+</body>
+</html>
